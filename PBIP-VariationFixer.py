@@ -1,29 +1,33 @@
 #!/usr/bin/env python3
 """
-Power BI PBIP Variation & Relationship Consistency Fixer (PBIP-VariationFixer.py).
+Power BI PBIP Variation & Relationship A-to-Z Consistency Fixer (PBIP-VariationFixer.py).
 
 Fixes Power BI Desktop errors such as:
   "The relationship for Variation 'Variation' must be defined on the current table,
    when a relationship is specified."
 
-Validates every column `variation` block across every Semantic Model against
-`relationships.tmdl` and `tables/*.tmdl` (including `LocalDateTable_*` tables):
-1. Checks that `variation.relationship` exists in `relationships.tmdl`.
-2. Checks that the referenced relationship's `fromColumn` is actually on the
-   **current table AND current column** owning the `variation`.
-3. Checks that `variation.defaultHierarchy` (`Table.'Hierarchy'`) exists on disk
-   and matches the relationship's `toTable`.
-4. Smart auto-recovery (`[RECOMMENDED]`):
-   - If `relationships.tmdl` already has a relationship owned by `(curTable, curCol)`
-     pointing to a valid `LocalDateTable_*` (or matching `defaultHierarchy` table),
-     repairs `variation.relationship` (and `defaultHierarchy` if mismatched) to match.
-   - If `defaultHierarchy` points to an unused existing `LocalDateTable_*` (with `Date`
-     column & hierarchy) and no relationship exists for `(curTable, curCol)` yet,
-     offers creating the `joinOnDateBehavior: datePartOnly` relationship and linking it.
-   - Otherwise, cleanly removes the stale/broken `variation` block so Power BI Desktop
-     opens cleanly without errors.
+Performs a complete A-to-Z audit across EVERY `.tmdl` file in each Semantic Model
+(including calculated tables, calculated columns, normal columns, `LocalDateTable_*`,
+and `relationships.tmdl`):
+1. Auto-expands single-file or `tables/` paths up to the enclosing `definition` /
+   `*.SemanticModel` folder so `relationships.tmdl` and all tables are always indexed.
+2. Validates EVERY `variation` block (fixing `in_expr` handling on calculated columns):
+   - Checks `relationship: <guid>` exists in `relationships.tmdl` (cleans duplicate lines).
+   - Checks `relationship.fromColumn` is defined on the **current table AND current column**.
+   - Detects flipped `LocalDateTable` relationships (`fromColumn: LocalDateTable_...`,
+     `toColumn: CurTable.CurCol`) and repairs them.
+   - Checks `defaultHierarchy` (`Table.'Hierarchy'`) exists on disk and matches `toTable`.
+3. Smart auto-recovery (`[RECOMMENDED]`):
+   - Re-links to an existing valid relationship owned by `(curTable, curCol)` -> `LocalDateTable_*`.
+   - Or flips a reversed `LocalDateTable -> curTable.curCol` relationship if unowned.
+   - Or creates a missing `joinOnDateBehavior: datePartOnly` relationship if an unused
+     matching `LocalDateTable_*` exists on disk.
+   - Or cleanly removes stale/orphaned `variation` blocks when no valid `LocalDateTable`
+     exists so Power BI Desktop loads cleanly.
+4. Also checks `relationships.tmdl` for orphaned/broken `LocalDateTable_*` relationships
+   (missing source/target tables or columns) and cleans them up safely.
 
-Preserves UTF-8 BOM, CRLF/LF line endings, and clean TMDL indentation.
+Preserves UTF-8 BOM, CRLF/LF line endings, and clean TMDL formatting.
 Standard Library Only — Zero external dependencies required.
 """
 
@@ -60,6 +64,25 @@ TMDL_OBJ_PATTERN = re.compile(
 )
 PROP_COLON_RE = re.compile(r"^(?P<indent>\s*)(?P<key>[A-Za-z_][A-Za-z0-9_]*)\s*:\s*(?P<val>.*?)(?P<eol>\r?\n|\r?)$")
 
+KNOWN_BOOL_FLAGS = {
+    "ishidden",
+    "isdefault",
+    "iskey",
+    "isnullable",
+    "isnameinferred",
+    "isdatatypeinferred",
+    "isavailableinmdx",
+    "isdefaultlabel",
+    "isdefaultimage",
+    "isunique",
+    "keepuniquerows",
+    "legacyredirects",
+    "returnerrorvaluesasnull",
+    "discourageimplicitmeasures",
+    "isprivate",
+    "showasvariationsonly",
+}
+
 
 @dataclass
 class TableSchema:
@@ -75,6 +98,10 @@ class RelInfo:
     rid: str
     norm_id: str
     file_path: Path
+    start_line: int
+    end_line: int
+    from_line_idx: Optional[int]
+    to_line_idx: Optional[int]
     from_table: Optional[str]       # norm lowercase
     from_col: Optional[str]         # norm lowercase
     to_table: Optional[str]         # norm lowercase
@@ -94,27 +121,50 @@ class VariationBlock:
     start_line: int                 # 0-indexed inclusive
     end_line: int                   # 0-indexed exclusive
     prop_indent: str
-    rel_line_idx: Optional[int]
-    rel_raw: Optional[str]
-    rel_norm: Optional[str]
-    hier_line_idx: Optional[int]
-    hier_raw: Optional[str]
-    hier_table_norm: Optional[str]
-    hier_name_norm: Optional[str]
+    rel_line_indices: List[int] = field(default_factory=list)
+    rel_raws: List[str] = field(default_factory=list)
+    rel_norms: List[str] = field(default_factory=list)
+    hier_line_indices: List[int] = field(default_factory=list)
+    hier_raws: List[str] = field(default_factory=list)
+    hier_table_norm: Optional[str] = None
+    hier_name_norm: Optional[str] = None
+
+    @property
+    def rel_line_idx(self) -> Optional[int]:
+        return self.rel_line_indices[0] if self.rel_line_indices else None
+
+    @property
+    def rel_raw(self) -> Optional[str]:
+        return self.rel_raws[0] if self.rel_raws else None
+
+    @property
+    def rel_norm(self) -> Optional[str]:
+        return self.rel_norms[0] if self.rel_norms else None
+
+    @property
+    def hier_line_idx(self) -> Optional[int]:
+        return self.hier_line_indices[0] if self.hier_line_indices else None
+
+    @property
+    def hier_raw(self) -> Optional[str]:
+        return self.hier_raws[0] if self.hier_raws else None
 
 
 @dataclass
 class VarStats:
     models_scanned: int = 0
     variations_scanned: int = 0
+    relationships_scanned: int = 0
     files_skipped_git_conflicts: int = 0
     files_modified: int = 0
     issues_found: int = 0
     issues_fixed: int = 0
     issues_skipped: int = 0
     relinked_count: int = 0
+    flipped_rels_count: int = 0
     created_rels_count: int = 0
     removed_vars_count: int = 0
+    removed_orphan_rels_count: int = 0
 
 
 def detect_eol(lines: List[str]) -> str:
@@ -177,16 +227,19 @@ def parse_tmdl_dot_ref(ref_str: str) -> Tuple[Optional[str], Optional[str]]:
     if not s:
         return None, None
     in_sq = False
+    in_dq = False
     dot_pos = None
     i = 0
     while i < len(s):
         ch = s[i]
-        if ch == "'":
+        if ch == "'" and not in_dq:
             if in_sq and i + 1 < len(s) and s[i + 1] == "'":
                 i += 2
                 continue
             in_sq = not in_sq
-        elif ch == "." and not in_sq:
+        elif ch == '"' and not in_sq:
+            in_dq = not in_dq
+        elif ch == "." and not in_sq and not in_dq:
             dot_pos = i
             break
         i += 1
@@ -207,6 +260,45 @@ def _is_valid_tmdl_obj(m_obj: Optional[re.Match]) -> bool:
     return True
 
 
+def _is_expr_exit_line(line: str, st: str, ind: int, expr_indent: int) -> bool:
+    """Determines whether a line inside a DAX/M expression exits the expression body."""
+    m_nx = TMDL_OBJ_PATTERN.match(line)
+    if _is_valid_tmdl_obj(m_nx):
+        otype = m_nx.group("type").lower()
+        if ind <= expr_indent:
+            return True
+        if ind <= expr_indent + 4 and otype in ("variation", "hierarchy", "level", "column", "measure", "partition"):
+            return True
+    if ind <= expr_indent + 4:
+        if re.match(r"^(?:[a-z][A-Za-z0-9_]*\s*:|annotation\s|changedProperty\s*=|extendedProperty\s)", st):
+            return True
+        if re.match(r"^[A-Za-z_][A-Za-z0-9_]*$", st) and st.lower() in KNOWN_BOOL_FLAGS:
+            return True
+    return False
+
+
+def _is_tmdl_fence_line(st: str) -> bool:
+    return st.startswith("```") or bool(re.search(r"=\s*```", st))
+
+
+def _resolve_scan_root(target_path: Path) -> Path:
+    """
+    If user passes a single `.tmdl` file or `definition/tables` subfolder, automatically
+    expand up to the enclosing `definition` or `*.SemanticModel` folder so `relationships.tmdl`
+    and all sibling tables are indexed.
+    """
+    p = target_path if target_path.is_dir() else target_path.parent
+    for parent in [p] + list(p.parents):
+        if parent.name.lower().endswith(".semanticmodel"):
+            return target_path if target_path.is_dir() and any(
+                d.name.lower().endswith(".semanticmodel") for d in target_path.iterdir() if d.is_dir()
+            ) else parent
+    for parent in [p] + list(p.parents):
+        if parent.name.lower() == "definition":
+            return parent
+    return p
+
+
 def _infer_semantic_model_root(file_path: Path, fallback_root: Path) -> Path:
     for parent in file_path.parents:
         if parent.name.lower().endswith(".semanticmodel"):
@@ -218,21 +310,18 @@ def _infer_semantic_model_root(file_path: Path, fallback_root: Path) -> Path:
 
 
 def collect_tmdl_by_model(target_path: Path) -> Dict[Path, List[Path]]:
+    scan_root = _resolve_scan_root(target_path)
     files_list: List[Path] = []
-    if target_path.is_file():
-        if target_path.suffix.lower() == ".tmdl":
-            files_list.append(target_path)
-    else:
-        for root, dirs, files in os.walk(target_path):
-            dirs[:] = sorted(d for d in dirs if d not in IGNORED_DIRS)
-            for fname in sorted(files):
-                fp = Path(root) / fname
-                if fp.suffix.lower() == ".tmdl":
-                    files_list.append(fp)
+    for root, dirs, files in os.walk(scan_root):
+        dirs[:] = sorted(d for d in dirs if d not in IGNORED_DIRS)
+        for fname in sorted(files):
+            fp = Path(root) / fname
+            if fp.suffix.lower() == ".tmdl":
+                files_list.append(fp)
 
     grouped: Dict[Path, List[Path]] = {}
     for fp in files_list:
-        grouped.setdefault(_infer_semantic_model_root(fp, target_path), []).append(fp)
+        grouped.setdefault(_infer_semantic_model_root(fp, scan_root), []).append(fp)
     return grouped
 
 
@@ -268,12 +357,12 @@ def index_model_for_variations(
     tmdl_files: List[Path],
 ) -> Tuple[
     Dict[str, TableSchema],
-    Dict[str, RelInfo],
+    Dict[str, List[RelInfo]],
     List[VariationBlock],
     Set[Path],
 ]:
     tables: Dict[str, TableSchema] = {}
-    rels: Dict[str, RelInfo] = {}
+    rels_by_id: Dict[str, List[RelInfo]] = {}
     variations: List[VariationBlock] = []
     conflict_files: Set[Path] = set()
 
@@ -298,6 +387,7 @@ def index_model_for_variations(
             ind_c, otype_c, exact_c, norm_c, st_c = stack.pop()
             if otype_c == "relationship":
                 ft = fc = tt = tc = None
+                fl_idx = tl_idx = None
                 f_raw = t_raw = ""
                 for li in range(st_c + 1, end_idx):
                     pm = PROP_COLON_RE.match(lines[li])
@@ -306,33 +396,45 @@ def index_model_for_variations(
                     pk = pm.group("key").lower()
                     pv = pm.group("val").strip()
                     if pk == "fromcolumn":
+                        fl_idx = li
                         f_raw = pv
                         pt, pc = parse_tmdl_dot_ref(pv)
                         if pt and pc:
                             ft, fc = pt.lower(), pc.lower()
                     elif pk == "tocolumn":
+                        tl_idx = li
                         t_raw = pv
                         pt, pc = parse_tmdl_dot_ref(pv)
                         if pt and pc:
                             tt, tc = pt.lower(), pc.lower()
-                rels[norm_c] = RelInfo(
-                    rid=exact_c,
-                    norm_id=norm_c,
-                    file_path=fp,
-                    from_table=ft,
-                    from_col=fc,
-                    to_table=tt,
-                    to_col=tc,
-                    from_raw=f_raw,
-                    to_raw=t_raw,
+                rels_by_id.setdefault(norm_c, []).append(
+                    RelInfo(
+                        rid=exact_c,
+                        norm_id=norm_c,
+                        file_path=fp,
+                        start_line=st_c,
+                        end_line=end_idx,
+                        from_line_idx=fl_idx,
+                        to_line_idx=tl_idx,
+                        from_table=ft,
+                        from_col=fc,
+                        to_table=tt,
+                        to_col=tc,
+                        from_raw=f_raw,
+                        to_raw=t_raw,
+                    )
                 )
             elif otype_c == "variation":
                 tbl_item = next((it for it in reversed(stack) if it[1] == "table"), None)
                 col_item = next((it for it in reversed(stack) if it[1] == "column"), None)
                 if not tbl_item or not col_item:
                     return
-                rel_idx = hier_idx = None
-                rel_raw = hier_raw = rel_norm = h_tbl = h_name = None
+                rel_idxs: List[int] = []
+                rel_raws: List[str] = []
+                rel_norms: List[str] = []
+                hier_idxs: List[int] = []
+                hier_raws: List[str] = []
+                h_tbl = h_name = None
                 prop_ind = lines[st_c][: len(lines[st_c]) - len(lines[st_c].lstrip())] + "\t"
                 for li in range(st_c + 1, end_idx):
                     pm = PROP_COLON_RE.match(lines[li])
@@ -342,15 +444,16 @@ def index_model_for_variations(
                     pk = pm.group("key").lower()
                     pv = pm.group("val").strip()
                     if pk == "relationship":
-                        rel_idx = li
-                        rel_raw = pv
-                        rel_norm = unquote_tmdl_name(pv).lower()
+                        rel_idxs.append(li)
+                        rel_raws.append(pv)
+                        rel_norms.append(unquote_tmdl_name(pv).lower())
                     elif pk == "defaulthierarchy":
-                        hier_idx = li
-                        hier_raw = pv
-                        ht, hn = parse_tmdl_dot_ref(pv)
-                        h_tbl = ht.lower() if ht else None
-                        h_name = hn.lower() if hn else None
+                        hier_idxs.append(li)
+                        hier_raws.append(pv)
+                        if h_tbl is None:
+                            ht, hn = parse_tmdl_dot_ref(pv)
+                            h_tbl = ht.lower() if ht else None
+                            h_name = hn.lower() if hn else None
                 variations.append(
                     VariationBlock(
                         file_path=fp,
@@ -362,11 +465,11 @@ def index_model_for_variations(
                         start_line=st_c,
                         end_line=end_idx,
                         prop_indent=prop_ind,
-                        rel_line_idx=rel_idx,
-                        rel_raw=rel_raw,
-                        rel_norm=rel_norm,
-                        hier_line_idx=hier_idx,
-                        hier_raw=hier_raw,
+                        rel_line_indices=rel_idxs,
+                        rel_raws=rel_raws,
+                        rel_norms=rel_norms,
+                        hier_line_indices=hier_idxs,
+                        hier_raws=hier_raws,
                         hier_table_norm=h_tbl,
                         hier_name_norm=h_name,
                     )
@@ -375,7 +478,7 @@ def index_model_for_variations(
         while i < n:
             line = lines[i]
             st = line.strip()
-            if "```" in st:
+            if _is_tmdl_fence_line(st):
                 if st.count("```") % 2 == 1:
                     in_fence = not in_fence
                 i += 1
@@ -386,10 +489,7 @@ def index_model_for_variations(
 
             ind = get_indent_level(line[: len(line) - len(line.lstrip())])
             if in_expr:
-                m_nx = TMDL_OBJ_PATTERN.match(line)
-                if _is_valid_tmdl_obj(m_nx) and ind <= expr_indent:
-                    in_expr = False
-                elif re.match(r"^(?:[a-z][A-Za-z0-9_]*\s*:|annotation\s|changedProperty\s*=|extendedProperty\s)", st) and ind <= expr_indent + 4:
+                if _is_expr_exit_line(line, st, ind, expr_indent):
                     in_expr = False
                 else:
                     i += 1
@@ -424,22 +524,30 @@ def index_model_for_variations(
         while stack:
             close_top(n)
 
-    return tables, rels, variations, conflict_files
+    return tables, rels_by_id, variations, conflict_files
 
 
 def _diagnose_variation(
     v: VariationBlock,
     tables: Dict[str, TableSchema],
-    rels: Dict[str, RelInfo],
+    rels_by_id: Dict[str, List[RelInfo]],
 ) -> List[str]:
     issues: List[str] = []
     cur_rel: Optional[RelInfo] = None
 
+    if len(v.rel_norms) > 1:
+        issues.append(f"Duplicated `relationship:` property ({len(v.rel_norms)} entries)")
+    if len(v.hier_raws) > 1:
+        issues.append(f"Duplicated `defaultHierarchy:` property ({len(v.hier_raws)} entries)")
+
     if v.rel_norm:
-        cur_rel = rels.get(v.rel_norm)
-        if cur_rel is None:
+        matches = rels_by_id.get(v.rel_norm, [])
+        if not matches:
             issues.append(f"`relationship: {v.rel_raw}` not found in relationships.tmdl")
+        elif len(matches) > 1:
+            issues.append(f"`relationship: {v.rel_raw}` is declared {len(matches)} times in relationships.tmdl")
         else:
+            cur_rel = matches[0]
             if cur_rel.from_table != v.table_norm:
                 issues.append(
                     f"`relationship: {v.rel_raw}` is defined on table '{cur_rel.from_table or '?'}' "
@@ -449,6 +557,10 @@ def _diagnose_variation(
                 issues.append(
                     f"`relationship: {v.rel_raw}` is defined on column '{cur_rel.from_col or '?'}' "
                     f"instead of current column '{v.table_exact}.{v.col_exact}'"
+                )
+            if cur_rel.to_table and cur_rel.to_table not in tables:
+                issues.append(
+                    f"`relationship: {v.rel_raw}` toTable '{cur_rel.to_table}' does not exist in tables/*.tmdl"
                 )
     elif v.hier_table_norm and v.hier_table_norm.startswith("localdatetable_"):
         issues.append("Variation references a LocalDateTable defaultHierarchy but has no `relationship:` property")
@@ -472,14 +584,14 @@ def _diagnose_variation(
 def _find_matching_rel_for_column(
     v: VariationBlock,
     tables: Dict[str, TableSchema],
-    rels: Dict[str, RelInfo],
+    rels_by_id: Dict[str, List[RelInfo]],
 ) -> Optional[RelInfo]:
-    """
-    Finds an existing valid relationship in `relationships.tmdl` whose `fromColumn` is
-    `(v.table_norm, v.col_norm)` and whose `toTable` exists on disk (preferring one matching `v.hier_table_norm`).
-    """
+    """Finds an existing valid relationship whose fromColumn is `(v.table_norm, v.col_norm)` and toTable exists."""
     candidates: List[RelInfo] = []
-    for r in rels.values():
+    for r_list in rels_by_id.values():
+        if len(r_list) != 1:
+            continue
+        r = r_list[0]
         if r.from_table == v.table_norm and r.from_col == v.col_norm:
             if r.to_table and r.to_table in tables and tables[r.to_table].hierarchies:
                 candidates.append(r)
@@ -494,15 +606,34 @@ def _find_matching_rel_for_column(
     return ldt[0] if ldt else candidates[0]
 
 
+def _find_flipped_ldt_relationship(
+    v: VariationBlock,
+    tables: Dict[str, TableSchema],
+    rels_by_id: Dict[str, List[RelInfo]],
+) -> Optional[RelInfo]:
+    """Detects a swapped LocalDateTable relationship: `fromColumn: LocalDateTable_*.Date -> toColumn: CurTable.CurCol`."""
+    for r_list in rels_by_id.values():
+        if len(r_list) != 1:
+            continue
+        r = r_list[0]
+        if (
+            r.to_table == v.table_norm
+            and r.to_col == v.col_norm
+            and r.from_table
+            and r.from_table.startswith("localdatetable_")
+            and r.from_table in tables
+            and tables[r.from_table].hierarchies
+        ):
+            if not v.hier_table_norm or v.hier_table_norm == r.from_table:
+                return r
+    return None
+
+
 def _can_create_ldt_relationship(
     v: VariationBlock,
     tables: Dict[str, TableSchema],
-    rels: Dict[str, RelInfo],
+    rels_by_id: Dict[str, List[RelInfo]],
 ) -> Optional[Tuple[TableSchema, str]]:
-    """
-    Checks if `v.hier_table_norm` is an existing, unowned `LocalDateTable_*` table with a
-    Date column and valid hierarchy, so a missing relationship can be safely synthesized.
-    """
     if not v.hier_table_norm or v.hier_table_norm not in tables:
         return None
     ldt = tables[v.hier_table_norm]
@@ -511,10 +642,10 @@ def _can_create_ldt_relationship(
     date_col = ldt.columns.get("date")
     if not date_col:
         return None
-    # Ensure no other table/column already owns this LocalDateTable
-    for r in rels.values():
-        if r.to_table == ldt.norm_name and (r.from_table != v.table_norm or r.from_col != v.col_norm):
-            return None
+    for r_list in rels_by_id.values():
+        for r in r_list:
+            if r.to_table == ldt.norm_name and (r.from_table != v.table_norm or r.from_col != v.col_norm):
+                return None
     return ldt, date_col
 
 
@@ -531,7 +662,7 @@ def process_variations(
         return stats
 
     print("\n" + CLR_CYAN + "=" * 80 + CLR_RESET)
-    title = "DRY-RUN VARIATION CONSISTENCY SCAN" if dry_run else "PBIP VARIATION & RELATIONSHIP FIXER"
+    title = "DRY-RUN VARIATION & RELATIONSHIP A-TO-Z SCAN" if dry_run else "PBIP VARIATION & RELATIONSHIP A-TO-Z FIXER"
     print(f"{CLR_BOLD}  {title}{CLR_RESET}")
     print(f"  Semantic model(s) detected: {len(grouped)}")
     print(CLR_CYAN + "=" * 80 + CLR_RESET)
@@ -544,28 +675,28 @@ def process_variations(
             break
         stats.models_scanned += 1
 
-        tables, rels, variations, conflict_files = index_model_for_variations(tmdl_files)
+        tables, rels_by_id, variations, conflict_files = index_model_for_variations(tmdl_files)
+        total_rels = sum(len(v) for v in rels_by_id.values())
         stats.variations_scanned += len(variations)
+        stats.relationships_scanned += total_rels
         stats.files_skipped_git_conflicts += len(conflict_files)
 
         print(
             f"\n{CLR_BOLD}Model [{m_idx}/{len(grouped)}]: {model_root}{CLR_RESET}\n"
-            f"  Indexed {len(tables)} table(s), {len(rels)} relationship(s), {len(variations)} variation(s)"
+            f"  Indexed {len(tables)} table(s), {total_rels} relationship(s), {len(variations)} variation(s)"
         )
         for cf in sorted(conflict_files):
             print(f"  {CLR_YELLOW}[SKIPPED - GIT CONFLICTS]{CLR_RESET} {cf.name}")
 
-        # Pending edits per file
         line_replacements: Dict[Path, Dict[int, str]] = {}
         lines_to_insert_after: Dict[Path, Dict[int, List[str]]] = {}
         lines_to_delete: Dict[Path, Set[int]] = {}
         rels_to_append: Dict[Path, List[str]] = {}
-        used_rel_ids: Set[str] = set(rels.keys())
+        used_rel_ids: Set[str] = set(rels_by_id.keys())
 
-        # Determine relationships file path in this model (if any)
         default_rel_file: Optional[Path] = next(
             (fp for fp in tmdl_files if fp.name.lower() == "relationships.tmdl"),
-            next((r.file_path for r in rels.values()), None),
+            next((rl[0].file_path for rl in rels_by_id.values() if rl), None),
         )
         if default_rel_file is None:
             def_dir = next((fp.parent for fp in tmdl_files if fp.name.lower() == "model.tmdl"), None)
@@ -574,17 +705,19 @@ def process_variations(
 
         model_issues_before = stats.issues_found
 
+        # Step 1: Validate every variation block in all tables/*.tmdl (including calculated columns)
         for v in variations:
             if quit_requested:
                 break
 
-            issues = _diagnose_variation(v, tables, rels)
+            issues = _diagnose_variation(v, tables, rels_by_id)
             if not issues:
                 continue
 
             stats.issues_found += 1
-            matching_rel = _find_matching_rel_for_column(v, tables, rels)
-            synth_ldt = None if matching_rel else _can_create_ldt_relationship(v, tables, rels)
+            matching_rel = _find_matching_rel_for_column(v, tables, rels_by_id)
+            flipped_rel = None if matching_rel else _find_flipped_ldt_relationship(v, tables, rels_by_id)
+            synth_ldt = None if (matching_rel or flipped_rel) else _can_create_ldt_relationship(v, tables, rels_by_id)
 
             print(
                 f"\n  {CLR_RED}[INVALID VARIATION]{CLR_RESET} {v.file_path.name}:{v.start_line + 1} "
@@ -593,11 +726,10 @@ def process_variations(
             for msg in issues:
                 print(f"    - {msg}")
 
-            # Describe recommended action
             if matching_rel is not None:
                 t_hier = tables[matching_rel.to_table]
                 best_hier = (
-                    t_hier.hierarchies.get(v.hier_name_norm)
+                    t_hier.hierarchies.get(v.hier_name_norm or "")
                     or t_hier.hierarchies.get("date hierarchy")
                     or next(iter(t_hier.hierarchies.values()))
                 )
@@ -607,6 +739,12 @@ def process_variations(
                     f"on `{v.table_exact}.{v.col_exact}` -> `{hier_ref_str}`"
                 )
                 rec_mode = "relink"
+            elif flipped_rel is not None:
+                print(
+                    f"    {CLR_GREEN}[RECOMMENDED FIX: SWAP & RE-LINK]{CLR_RESET} Relationship '{flipped_rel.rid}' has swapped endpoints "
+                    f"(`{flipped_rel.from_raw} -> {flipped_rel.to_raw}`)"
+                )
+                rec_mode = "flip_relink"
             elif synth_ldt is not None and default_rel_file is not None:
                 ldt_tbl, ldt_date_col = synth_ldt
                 print(
@@ -652,6 +790,28 @@ def process_variations(
 
             chosen_mode = "remove" if action == "d" else rec_mode
 
+            def _write_variation_prop(var_obj: VariationBlock, rel_id_val: str, hier_ref_val: str, eol_s: str) -> None:
+                if var_obj.rel_line_indices:
+                    line_replacements.setdefault(var_obj.file_path, {})[var_obj.rel_line_indices[0]] = (
+                        f"{var_obj.prop_indent}relationship: {rel_id_val}{eol_s}"
+                    )
+                    for extra_ri in var_obj.rel_line_indices[1:]:
+                        lines_to_delete.setdefault(var_obj.file_path, set()).add(extra_ri)
+                else:
+                    lines_to_insert_after.setdefault(var_obj.file_path, {}).setdefault(var_obj.start_line, []).append(
+                        f"{var_obj.prop_indent}relationship: {rel_id_val}{eol_s}"
+                    )
+                if var_obj.hier_line_indices:
+                    line_replacements.setdefault(var_obj.file_path, {})[var_obj.hier_line_indices[0]] = (
+                        f"{var_obj.prop_indent}defaultHierarchy: {hier_ref_val}{eol_s}"
+                    )
+                    for extra_hi in var_obj.hier_line_indices[1:]:
+                        lines_to_delete.setdefault(var_obj.file_path, set()).add(extra_hi)
+                else:
+                    lines_to_insert_after.setdefault(var_obj.file_path, {}).setdefault(var_obj.start_line, []).append(
+                        f"{var_obj.prop_indent}defaultHierarchy: {hier_ref_val}{eol_s}"
+                    )
+
             if chosen_mode == "relink" and matching_rel is not None:
                 _, orig_lines = read_utf8_lines(v.file_path)
                 eol = detect_eol(orig_lines)
@@ -662,28 +822,42 @@ def process_variations(
                     or next(iter(t_hier.hierarchies.values()))
                 )
                 hier_ref_str = f"{quote_tmdl_ident(t_hier.exact_name)}.{quote_tmdl_ident(best_hier)}"
-
-                if v.rel_line_idx is not None:
-                    line_replacements.setdefault(v.file_path, {})[v.rel_line_idx] = (
-                        f"{v.prop_indent}relationship: {matching_rel.rid}{eol}"
-                    )
-                else:
-                    lines_to_insert_after.setdefault(v.file_path, {}).setdefault(v.start_line, []).append(
-                        f"{v.prop_indent}relationship: {matching_rel.rid}{eol}"
-                    )
-
-                if v.hier_line_idx is not None:
-                    line_replacements.setdefault(v.file_path, {})[v.hier_line_idx] = (
-                        f"{v.prop_indent}defaultHierarchy: {hier_ref_str}{eol}"
-                    )
-                else:
-                    lines_to_insert_after.setdefault(v.file_path, {}).setdefault(v.start_line, []).append(
-                        f"{v.prop_indent}defaultHierarchy: {hier_ref_str}{eol}"
-                    )
-
+                _write_variation_prop(v, matching_rel.rid, hier_ref_str, eol)
                 stats.issues_fixed += 1
                 stats.relinked_count += 1
                 print(f"    {CLR_GREEN}[FIXED]{CLR_RESET} Re-linked variation to relationship `{matching_rel.rid}`.")
+
+            elif chosen_mode == "flip_relink" and flipped_rel is not None:
+                _, v_lines = read_utf8_lines(v.file_path)
+                v_eol = detect_eol(v_lines)
+                _, r_lines = read_utf8_lines(flipped_rel.file_path)
+                r_eol = detect_eol(r_lines)
+                new_from = f"{quote_tmdl_ident(v.table_exact)}.{quote_tmdl_ident(v.col_exact)}"
+                t_hier = tables[flipped_rel.from_table]
+                date_col = t_hier.columns.get("date") or "Date"
+                new_to = f"{quote_tmdl_ident(t_hier.exact_name)}.{quote_tmdl_ident(date_col)}"
+                if flipped_rel.from_line_idx is not None:
+                    f_ind = r_lines[flipped_rel.from_line_idx][: len(r_lines[flipped_rel.from_line_idx]) - len(r_lines[flipped_rel.from_line_idx].lstrip())]
+                    line_replacements.setdefault(flipped_rel.file_path, {})[flipped_rel.from_line_idx] = (
+                        f"{f_ind}fromColumn: {new_from}{r_eol}"
+                    )
+                if flipped_rel.to_line_idx is not None:
+                    t_ind = r_lines[flipped_rel.to_line_idx][: len(r_lines[flipped_rel.to_line_idx]) - len(r_lines[flipped_rel.to_line_idx].lstrip())]
+                    line_replacements.setdefault(flipped_rel.file_path, {})[flipped_rel.to_line_idx] = (
+                        f"{t_ind}toColumn: {new_to}{r_eol}"
+                    )
+                flipped_rel.from_table, flipped_rel.to_table = v.table_norm, t_hier.norm_name
+                flipped_rel.from_col, flipped_rel.to_col = v.col_norm, date_col.lower()
+                best_hier = (
+                    t_hier.hierarchies.get(v.hier_name_norm or "")
+                    or t_hier.hierarchies.get("date hierarchy")
+                    or next(iter(t_hier.hierarchies.values()))
+                )
+                hier_ref_str = f"{quote_tmdl_ident(t_hier.exact_name)}.{quote_tmdl_ident(best_hier)}"
+                _write_variation_prop(v, flipped_rel.rid, hier_ref_str, v_eol)
+                stats.issues_fixed += 1
+                stats.flipped_rels_count += 1
+                print(f"    {CLR_GREEN}[FIXED]{CLR_RESET} Swapped relationship `{flipped_rel.rid}` endpoints & linked variation.")
 
             elif chosen_mode == "create_link" and synth_ldt is not None and default_rel_file is not None:
                 ldt_tbl, ldt_date_col = synth_ldt
@@ -710,27 +884,31 @@ def process_variations(
                     rel_eol,
                 ])
 
-                rels[new_rid.lower()] = RelInfo(
-                    rid=new_rid,
-                    norm_id=new_rid.lower(),
-                    file_path=default_rel_file,
-                    from_table=v.table_norm,
-                    from_col=v.col_norm,
-                    to_table=ldt_tbl.norm_name,
-                    to_col=ldt_date_col.lower(),
-                    from_raw=from_ref,
-                    to_raw=to_ref,
+                rels_by_id[new_rid.lower()] = [
+                    RelInfo(
+                        rid=new_rid,
+                        norm_id=new_rid.lower(),
+                        file_path=default_rel_file,
+                        start_line=-1,
+                        end_line=-1,
+                        from_line_idx=None,
+                        to_line_idx=None,
+                        from_table=v.table_norm,
+                        from_col=v.col_norm,
+                        to_table=ldt_tbl.norm_name,
+                        to_col=ldt_date_col.lower(),
+                        from_raw=from_ref,
+                        to_raw=to_ref,
+                    )
+                ]
+
+                best_hier = (
+                    ldt_tbl.hierarchies.get(v.hier_name_norm or "")
+                    or ldt_tbl.hierarchies.get("date hierarchy")
+                    or next(iter(ldt_tbl.hierarchies.values()))
                 )
-
-                if v.rel_line_idx is not None:
-                    line_replacements.setdefault(v.file_path, {})[v.rel_line_idx] = (
-                        f"{v.prop_indent}relationship: {new_rid}{eol}"
-                    )
-                else:
-                    lines_to_insert_after.setdefault(v.file_path, {}).setdefault(v.start_line, []).append(
-                        f"{v.prop_indent}relationship: {new_rid}{eol}"
-                    )
-
+                hier_ref_str = f"{quote_tmdl_ident(ldt_tbl.exact_name)}.{quote_tmdl_ident(best_hier)}"
+                _write_variation_prop(v, new_rid, hier_ref_str, eol)
                 stats.issues_fixed += 1
                 stats.created_rels_count += 1
                 print(
@@ -745,8 +923,46 @@ def process_variations(
                 stats.removed_vars_count += 1
                 print(f"    {CLR_GREEN}[REMOVED]{CLR_RESET} Removed broken variation '{v.var_name}'.")
 
+        # Step 2: A-to-Z check across relationships.tmdl for orphaned LocalDateTable relationships
+        for norm_id, r_list in sorted(rels_by_id.items()):
+            for r in r_list:
+                if r.start_line < 0:
+                    continue
+                is_ldt_rel = bool(
+                    (r.from_table and r.from_table.startswith("localdatetable_"))
+                    or (r.to_table and r.to_table.startswith("localdatetable_"))
+                )
+                if not is_ldt_rel:
+                    continue
+                from_ok = bool(r.from_table in tables and r.from_col and r.from_col in tables[r.from_table].columns)
+                to_ok = bool(r.to_table in tables and r.to_col and r.to_col in tables[r.to_table].columns)
+                if from_ok and to_ok:
+                    continue
+
+                stats.issues_found += 1
+                print(
+                    f"\n  {CLR_RED}[ORPHAN LOCALDATETABLE RELATIONSHIP]{CLR_RESET} "
+                    f"{r.file_path.name}:{r.start_line + 1} relationship '{r.rid}' ({r.from_raw} -> {r.to_raw})"
+                )
+                if dry_run:
+                    continue
+                if global_auto:
+                    do_del = True
+                    print(f"    {CLR_GREEN}[AUTO-DELETE]{CLR_RESET} Removing orphaned LocalDateTable relationship.")
+                else:
+                    ans = input("    Remove this orphaned LocalDateTable relationship? (y/s): ").strip().lower()
+                    do_del = ans == "y"
+                if do_del:
+                    del_set = lines_to_delete.setdefault(r.file_path, set())
+                    for k in range(r.start_line, r.end_line):
+                        del_set.add(k)
+                    stats.issues_fixed += 1
+                    stats.removed_orphan_rels_count += 1
+                else:
+                    stats.issues_skipped += 1
+
         if stats.issues_found == model_issues_before:
-            print(f"  {CLR_GREEN}[CLEAN]{CLR_RESET} All variation blocks in this model are consistent.")
+            print(f"  {CLR_GREEN}[CLEAN]{CLR_RESET} All variations and LocalDateTable relationships in this model are consistent.")
             continue
 
         if dry_run:
@@ -783,8 +999,6 @@ def process_variations(
                 eol = detect_eol(rlines)
                 if rlines and rlines[-1].strip():
                     rlines.append(eol)
-                if rlines and rlines[-1] != eol:
-                    pass
                 rlines.extend(extra_lines)
                 cleaned = collapse_excessive_blanks(rlines, eol)
                 write_utf8_lines(rel_fp, cleaned, has_bom)
@@ -798,25 +1012,28 @@ def process_variations(
     print(CLR_CYAN + "=" * 80 + CLR_RESET)
     print(f"  Semantic models scanned        : {stats.models_scanned}")
     print(f"  Variation blocks scanned       : {stats.variations_scanned}")
+    print(f"  Relationships scanned          : {stats.relationships_scanned}")
     print(f"  Files skipped (Git conflicts)  : {stats.files_skipped_git_conflicts}")
     print(f"  Files modified                 : {stats.files_modified}")
-    print(f"  Variation issues found         : {stats.issues_found}")
+    print(f"  Issues found                   : {stats.issues_found}")
     if not dry_run:
-        print(f"  Variation issues fixed         : {stats.issues_fixed}")
-        print(f"  Variation issues skipped       : {stats.issues_skipped}")
+        print(f"  Issues fixed                   : {stats.issues_fixed}")
+        print(f"  Issues skipped                 : {stats.issues_skipped}")
         print(f"  Re-linked to matching rel      : {stats.relinked_count}")
+        print(f"  Flipped swapped LDT rels       : {stats.flipped_rels_count}")
         print(f"  Created & linked missing rel   : {stats.created_rels_count}")
         print(f"  Removed stale variations       : {stats.removed_vars_count}")
+        print(f"  Removed orphan LDT rels        : {stats.removed_orphan_rels_count}")
     return stats
 
 
 def choose_menu_option() -> Optional[str]:
     print("\n" + CLR_CYAN + "=" * 80 + CLR_RESET)
-    print(CLR_BOLD + "  Power BI PBIP Variation & Relationship Fixer" + CLR_RESET)
+    print(CLR_BOLD + "  Power BI PBIP Variation & Relationship A-to-Z Fixer" + CLR_RESET)
     print(CLR_CYAN + "=" * 80 + CLR_RESET)
-    print("  1 - Scan & Fix Variation Errors Interactively (smart auto-match recommendations)")
-    print("  2 - Auto-Fix All Variation Errors (re-link valid rels, create missing LocalDateTable links, or remove stale)")
-    print("  3 - Dry-Run Scan Only (report all Variation & relationship mismatches without modifying files)")
+    print("  1 - A-to-Z Scan & Fix Variation + Relationship Errors Interactively")
+    print("  2 - Auto-Fix All Variation & Relationship Errors (re-link, flip, create, or remove stale)")
+    print("  3 - Dry-Run Scan Only (report all Variation & relationship mismatches without editing)")
     print("  4 - Exit")
     while True:
         c = input("Enter option (1, 2, 3, or 4): ").strip()
@@ -829,18 +1046,18 @@ def choose_menu_option() -> Optional[str]:
 
 def main() -> None:
     parser = argparse.ArgumentParser(
-        description="Fix PBIP Variation 'relationship must be defined on the current table' and LocalDateTable errors."
+        description="A-to-Z PBIP Variation & Relationship Consistency Fixer."
     )
     parser.add_argument("path", nargs="?", help="Path to PBIP folder, SemanticModel, definition folder, or .tmdl file.")
     parser.add_argument(
         "--auto-fix",
         action="store_true",
-        help="Automatically apply recommended Variation fixes without prompting.",
+        help="Automatically apply recommended Variation & relationship fixes without prompting.",
     )
     parser.add_argument(
         "--dry-run",
         action="store_true",
-        help="Scan and report Variation mismatches without modifying any files.",
+        help="Scan and report Variation & relationship mismatches without modifying any files.",
     )
     args = parser.parse_args()
 
