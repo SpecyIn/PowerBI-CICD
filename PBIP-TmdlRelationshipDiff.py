@@ -130,7 +130,7 @@ def parse_tmdl_member_ref(ref_str: str) -> Tuple[str, str]:
             right = unquote_tmdl_name(right)
         return left, right
 
-    m_brk = re.match(r"^(?P<tbl>.+?)\[(?P<col>[^\]]+)\]$", s)
+    m_brk = re.match(r"^(?P<tbl>.+?)\[(?P<col>(?:[^\[\]]|\]\])+)\]$", s)
     if m_brk:
         left = unquote_tmdl_name(m_brk.group("tbl"))
         right = m_brk.group("col").replace("]]", "]").strip()
@@ -139,12 +139,21 @@ def parse_tmdl_member_ref(ref_str: str) -> Tuple[str, str]:
     return "", ""
 
 
-def parse_relationships_from_file(file_path: Path) -> List[ParsedRelationship]:
-    """Extracts all `relationship ...` blocks from a TMDL View text file or `relationships.tmdl`."""
+def _read_text_auto(file_path: Path) -> str:
+    """Decodes UTF-8 (with/without BOM) or UTF-16 LE/BE files cleanly."""
     raw = file_path.read_bytes()
     if raw.startswith(b"\xef\xbb\xbf"):
-        raw = raw[3:]
-    text = raw.decode("utf-8", errors="replace")
+        return raw[3:].decode("utf-8", errors="replace")
+    if raw.startswith((b"\xff\xfe", b"\xfe\xff")):
+        return raw.decode("utf-16", errors="replace")
+    if b"\x00" in raw[:400]:
+        return raw.decode("utf-16-le", errors="replace")
+    return raw.decode("utf-8", errors="replace")
+
+
+def parse_relationships_from_file(file_path: Path) -> List[ParsedRelationship]:
+    """Extracts all `relationship ...` blocks from a TMDL View text file or `relationships.tmdl`."""
+    text = _read_text_auto(file_path)
     lines = text.splitlines()
 
     rels: List[ParsedRelationship] = []
@@ -204,12 +213,15 @@ def parse_relationships_from_file(file_path: Path) -> List[ParsedRelationship]:
         is_active = "true"
         extras: Dict[str, str] = {}
 
-        for bl in raw_block[1:]:
+        rel_body_lines = raw_block[1:]
+        for idx_b, bl in enumerate(rel_body_lines):
             pm = PROP_COLON_RE.match(bl)
             if not pm:
                 continue
             pk = pm.group("key").lower()
             pv = pm.group("val").strip()
+            if not pv and idx_b + 1 < len(rel_body_lines):
+                pv = rel_body_lines[idx_b + 1].strip()
             if pk == "fromcolumn":
                 from_raw = pv
             elif pk == "tocolumn":
@@ -218,6 +230,10 @@ def parse_relationships_from_file(file_path: Path) -> List[ParsedRelationship]:
                 is_active = pv.lower()
             else:
                 extras[pk] = pv
+
+        if not from_raw and not to_raw:
+            i = j
+            continue
 
         ft, fc = parse_tmdl_member_ref(from_raw)
         tt, tc = parse_tmdl_member_ref(to_raw)
@@ -340,9 +356,9 @@ def compare_relationship_files(
             for idx, r in enumerate(missing_list, 1):
                 extra_note = "  [isActive: false]" if r.is_active == "false" else ""
                 lines_out.append(f"{idx:3d}. {r.display_endpoint}{extra_note}   (ID in {source_name}: {r.rel_id})")
+            lines_out.extend(["", "=" * 80, "TMDL VIEW SCRIPT (Copy below into Power BI TMDL View)", "=" * 80, ""])
         else:
             lines_out.append(f"(None missing — all {len(source_rels)} relationships in {source_name} are present in {target_name}.)")
-        lines_out.extend(["", "=" * 80, "TMDL VIEW SCRIPT (Copy below into Power BI TMDL View)", "=" * 80, ""])
 
     if missing_list:
         lines_out.append("createOrReplace")
@@ -351,7 +367,7 @@ def compare_relationship_files(
             lines_out.extend(r.block_lines)
             lines_out.append("")
 
-    output_file.write_text("\n".join(lines_out), encoding="utf-8")
+    output_file.write_text("\n".join(lines_out) + ("\n" if lines_out else ""), encoding="utf-8")
     print(f"\n  {CLR_GREEN}[SAVED]{CLR_RESET} Written {len(missing_list)} missing relationship(s) to: {output_file}")
 
     return missing_list, other_side_list
