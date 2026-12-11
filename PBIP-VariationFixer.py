@@ -260,7 +260,7 @@ def _is_valid_tmdl_obj(m_obj: Optional[re.Match]) -> bool:
     return True
 
 
-def _is_expr_exit_line(line: str, st: str, ind: int, expr_indent: int) -> bool:
+def _is_expr_exit_line(line: str, st: str, ind: int, expr_indent: int, expr_otype: str) -> bool:
     """Determines whether a line inside a DAX/M expression exits the expression body."""
     m_nx = TMDL_OBJ_PATTERN.match(line)
     if _is_valid_tmdl_obj(m_nx):
@@ -270,6 +270,9 @@ def _is_expr_exit_line(line: str, st: str, ind: int, expr_indent: int) -> bool:
         if ind <= expr_indent + 4 and otype in ("variation", "hierarchy", "level", "column", "measure", "partition"):
             return True
     if ind <= expr_indent + 4:
+        # Note: for `table Name = ...`, table's own properties/columns are indented at > expr_indent
+        if expr_otype == "table" and ind <= expr_indent:
+            return False
         if re.match(r"^(?:[a-z][A-Za-z0-9_]*\s*:|annotation\s|changedProperty\s*=|extendedProperty\s)", st):
             return True
         if re.match(r"^[A-Za-z_][A-Za-z0-9_]*$", st) and st.lower() in KNOWN_BOOL_FLAGS:
@@ -378,6 +381,9 @@ def index_model_for_variations(
         in_fence = False
         in_expr = False
         expr_indent = -1
+        expr_otype = ""
+        in_multiline_prop = False
+        multiline_prop_indent = -1
         # (indent, otype, exact_name, norm_name, start_line)
         stack: List[Tuple[int, str, str, str, int]] = []
         n = len(lines)
@@ -488,9 +494,17 @@ def index_model_for_variations(
                 continue
 
             ind = get_indent_level(line[: len(line) - len(line.lstrip())])
+
+            if in_multiline_prop:
+                if ind > multiline_prop_indent:
+                    i += 1
+                    continue
+                in_multiline_prop = False
+
             if in_expr:
-                if _is_expr_exit_line(line, st, ind, expr_indent):
+                if _is_expr_exit_line(line, st, ind, expr_indent, expr_otype):
                     in_expr = False
+                    expr_otype = ""
                 else:
                     i += 1
                     continue
@@ -513,16 +527,44 @@ def index_model_for_variations(
                 elif otype == "hierarchy" and norm and cur_tbl and cur_tbl in tables:
                     tables[cur_tbl].hierarchies[norm] = oname
 
-                if has_eq and otype in ("measure", "column", "expression", "calculationitem", "partition"):
+                if has_eq and otype in ("table", "measure", "column", "expression", "calculationitem", "partition"):
                     in_expr = True
                     expr_indent = ind
-            elif re.match(r"^(source|expression|filterExpression)\s*=", st):
+                    expr_otype = otype
+            elif re.match(r"^(source|expression|filterExpression|formatStringDefinition)\s*=", st):
                 in_expr = True
                 expr_indent = ind
+                expr_otype = "prop"
+            elif re.match(r"^(?:annotation|extendedProperty)\s+[^=\s]+\s*=", st, re.IGNORECASE):
+                in_multiline_prop = True
+                multiline_prop_indent = ind
             i += 1
 
         while stack:
             close_top(n)
+
+    # Sanity-check: ensure no `^\s*variation\s+` header outside fences was missed
+    parsed_var_locs = {(v.file_path, v.start_line) for v in variations}
+    for fp in tmdl_files:
+        if fp in conflict_files:
+            continue
+        try:
+            _, lines = read_utf8_lines(fp)
+        except Exception:
+            continue
+        in_f = False
+        for li, line in enumerate(lines):
+            st = line.strip()
+            if _is_tmdl_fence_line(st):
+                if st.count("```") % 2 == 1:
+                    in_f = not in_f
+                continue
+            if not in_f and re.match(r"^\s*variation\s+\S+", line, re.IGNORECASE):
+                if (fp, li) not in parsed_var_locs:
+                    print(
+                        f"  {CLR_YELLOW}[WARNING - UNPARSED VARIATION]{CLR_RESET} {fp.name}:{li + 1} "
+                        f"(`{st}`) — check enclosing table/column structure."
+                    )
 
     return tables, rels_by_id, variations, conflict_files
 
