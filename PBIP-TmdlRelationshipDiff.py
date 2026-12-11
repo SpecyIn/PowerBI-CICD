@@ -46,6 +46,25 @@ CLR_CYAN = "\033[1;36m"
 
 REL_HDR_RE = re.compile(r"^(?P<indent>\s*)relationship\s+(?P<id>.+?)\s*$", re.IGNORECASE)
 PROP_COLON_RE = re.compile(r"^(?P<indent>\s*)(?P<key>[A-Za-z_][A-Za-z0-9_]*)\s*:\s*(?P<val>.*?)\s*$")
+_BLOCK_TERMINATOR_RE = re.compile(
+    r"^\s*(?:createOrReplace\b|create\b|alter\b|delete\b|relationship\s+|"
+    r"table\s+|expression\s+|model\b|role\s+|perspective\s+|cultureInfo\s+|ref\s+)",
+    re.IGNORECASE,
+)
+_KNOWN_REL_PROPS = {
+    "fromcolumn",
+    "tocolumn",
+    "fromcardinality",
+    "tocardinality",
+    "crossfilteringbehavior",
+    "securityfilteringbehavior",
+    "joinondatedbehavior",
+    "joinondatebehavior",
+    "relyonreferentialintegrity",
+    "isactive",
+    "lineagetag",
+    "sourcelineagetag",
+}
 
 
 @dataclass
@@ -186,8 +205,17 @@ def parse_relationships_from_file(file_path: Path) -> List[ParsedRelationship]:
             nxt = lines[j]
             ns = nxt.strip()
             if ns and not ns.startswith("///"):
+                # Always end at another relationship or top-level TMDL statement
+                if _BLOCK_TERMINATOR_RE.match(nxt):
+                    break
+                # Check if this is a relationship property (allow mixed tabs/spaces indentation)
+                pm_chk = PROP_COLON_RE.match(nxt)
+                is_rel_prop = (
+                    (pm_chk is not None and pm_chk.group("key").lower() in _KNOWN_REL_PROPS)
+                    or bool(re.match(r"^(?:annotation\s|changedProperty\s*=|extendedProperty\s)", ns, re.IGNORECASE))
+                )
                 n_ind = get_indent_level(nxt[: len(nxt) - len(nxt.lstrip())])
-                if n_ind <= rel_ind:
+                if not is_rel_prop and n_ind <= rel_ind:
                     break
             j += 1
 
@@ -232,11 +260,21 @@ def parse_relationships_from_file(file_path: Path) -> List[ParsedRelationship]:
                 extras[pk] = pv
 
         if not from_raw and not to_raw:
+            print(
+                f"  {CLR_YELLOW}[WARNING]{CLR_RESET} {file_path.name}:{start_idx + 1}: "
+                f"`relationship {rel_id}` has no fromColumn/toColumn — skipped."
+            )
             i = j
             continue
 
         ft, fc = parse_tmdl_member_ref(from_raw)
         tt, tc = parse_tmdl_member_ref(to_raw)
+
+        if not ft or not fc or not tt or not tc:
+            print(
+                f"  {CLR_YELLOW}[WARNING]{CLR_RESET} {file_path.name}:{start_idx + 1}: "
+                f"`relationship {rel_id}` could not split endpoints (`{from_raw}` -> `{to_raw}`)."
+            )
 
         rels.append(
             ParsedRelationship(
@@ -283,13 +321,16 @@ def compare_relationship_files(
 
     # Build lookup sets for target & source
     target_keys: Set[Tuple[str, str, str, str]] = set()
+    target_by_key: Dict[Tuple[str, str, str, str], ParsedRelationship] = {}
     target_dups: Dict[Tuple[str, str, str, str], int] = {}
     for r in target_rels:
         k = r.match_key(case_sensitive)
         target_dups[k] = target_dups.get(k, 0) + 1
         target_keys.add(k)
+        target_by_key.setdefault(k, r)
         if bidirectional_match:
-            target_keys.add((k[2], k[3], k[0], k[1]))
+            rev_k = (k[2], k[3], k[0], k[1])
+            target_keys.add(rev_k)
 
     source_keys: Set[Tuple[str, str, str, str]] = set()
     source_dups: Dict[Tuple[str, str, str, str], int] = {}
@@ -306,6 +347,13 @@ def compare_relationship_files(
             matched_count += 1
         else:
             missing_list.append(r)
+
+    reversed_matches: Dict[int, ParsedRelationship] = {}
+    for idx_m, r in enumerate(missing_list):
+        k = r.match_key(case_sensitive)
+        rev_k = (k[2], k[3], k[0], k[1])
+        if rev_k in target_by_key:
+            reversed_matches[idx_m] = target_by_key[rev_k]
 
     other_side_list: List[ParsedRelationship] = [
         r for r in target_rels if r.match_key(case_sensitive) not in source_keys
@@ -334,7 +382,9 @@ def compare_relationship_files(
         print(f"\n  {CLR_BOLD}Missing from {target_name} (present in {source_name}):{CLR_RESET}")
         for idx, r in enumerate(missing_list, 1):
             extra_note = " [isActive: false]" if r.is_active == "false" else ""
-            print(f"    {idx:3d}. {r.display_endpoint}{extra_note}  (line {r.start_line}, ID: {r.rel_id})")
+            rev_hit = reversed_matches.get(idx - 1)
+            rev_note = f"  {CLR_YELLOW}[REVERSED IN {target_name} line {rev_hit.start_line}: {rev_hit.display_endpoint}]{CLR_RESET}" if rev_hit else ""
+            print(f"    {idx:3d}. {r.display_endpoint}{extra_note}  (line {r.start_line}, ID: {r.rel_id}){rev_note}")
     else:
         print(f"\n  {CLR_GREEN}All relationships in {source_name} exist in {target_name}!{CLR_RESET}")
 
@@ -355,7 +405,9 @@ def compare_relationship_files(
         if missing_list:
             for idx, r in enumerate(missing_list, 1):
                 extra_note = "  [isActive: false]" if r.is_active == "false" else ""
-                lines_out.append(f"{idx:3d}. {r.display_endpoint}{extra_note}   (ID in {source_name}: {r.rel_id})")
+                rev_hit = reversed_matches.get(idx - 1)
+                rev_note = f"  [EXISTS REVERSED in {target_name} line {rev_hit.start_line}]" if rev_hit else ""
+                lines_out.append(f"{idx:3d}. {r.display_endpoint}{extra_note}{rev_note}   (ID in {source_name}: {r.rel_id})")
             lines_out.extend(["", "=" * 80, "TMDL VIEW SCRIPT (Copy below into Power BI TMDL View)", "=" * 80, ""])
         else:
             lines_out.append(f"(None missing — all {len(source_rels)} relationships in {source_name} are present in {target_name}.)")
