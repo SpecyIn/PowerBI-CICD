@@ -1,21 +1,17 @@
 #!/usr/bin/env python3
 """
-Power BI PBIP LineageTag & LogicalId Conflict Sync Resolver (PBIP-IdConflictResolver.py).
+Power BI PBIP LineageTag, LogicalId, Column, Culture & TMDL Health Resolver (PBIP-IdConflictResolver.py).
 
-Purpose-built interactive and CLI tool that fixes LineageTag / LogicalId conflicts FIRST
-while preserving all remaining additions and non-ID conflicts:
+Purpose-built interactive and CLI tool that:
 
-1. Matches objects by type & name (e.g. same column/measure/table name in table.tmdl,
-   both within a Git conflict block and against existing objects in the same .tmdl file,
-   as well as matching IDs in .platform / .json / .pbir / .pbip files).
-2. Prompts the user to accept either Incoming or Outgoing (Current / HEAD) IDs
-   (with per-category 1A/2A and global 1ALL/2ALL auto-accept options, plus skip/quit).
-3. Updates ONLY the ID values (lineageTag, sourceLineageTag, logicalId, sourceLogicalId)
-   so both sides have the exact same ID:
-   - If no other differences remain -> cleanly resolves & removes the conflict markers.
-   - If additions or other differences remain -> keeps the Git conflict markers intact
-     with both sides now sharing the same chosen ID.
-4. Never merges IDs across two different column/object names (pure additions stay untouched).
+1. Fixes LineageTag / LogicalId conflicts FIRST while preserving remaining additions/conflicts:
+   - Matches objects by type & name (table, column, measure, .platform / .json / .pbir / .pbip).
+   - Prompts to accept Incoming or Outgoing (HEAD) IDs (1A/2A, 1ALL/2ALL, skip, quit).
+   - Removes conflict markers only if no other differences remain; otherwise keeps them synced.
+2. Merges TMDL column & table property additions from both sides without duplicates.
+3. Deep-merges `cultures/en-US.tmdl` `linguisticMetadata` JSON from both sides.
+4. Fixes TMDL DuplicatedProperty (`defaultHierarchy`, `relationship`, `isDefault`, etc.) & DuplicatedObject
+   parsing errors across `.tmdl` files, cross-checking `LocalDateTable_*` and `relationships.tmdl`.
 5. Preserves UTF-8 BOM, original line endings (CRLF/LF), indentation, and JSON commas.
 
 Standard Library Only — Zero external dependencies required.
@@ -140,6 +136,15 @@ class Stats:
     culture_conflicts_found: int = 0
     culture_files_merged: int = 0
     culture_files_skipped: int = 0
+    health_files_with_git_conflicts: int = 0
+    health_exact_dups_fixed: int = 0
+    health_diff_dups_found: int = 0
+    health_diff_dups_fixed: int = 0
+    health_diff_dups_skipped: int = 0
+    health_dup_objects_found: int = 0
+    health_dup_objects_fixed: int = 0
+    health_dup_objects_skipped: int = 0
+    health_broken_variation_refs: int = 0
 
 
 @dataclass
@@ -283,6 +288,37 @@ def get_category(key_lower: str) -> str:
     return "lineage" if key_lower in LINEAGE_KEYS else "logical_id"
 
 
+def _advance_stack_on_slice(
+    base_stack: List[Tuple[int, str, str, str]],
+    lines: List[str],
+    indices: List[int],
+) -> List[Tuple[int, str, str, str]]:
+    """Simulates TMDL enclosing stack transitions across one side of a conflict block."""
+    st = list(base_stack)
+    in_f = False
+    for idx in indices:
+        line = lines[idx]
+        s = line.strip()
+        if s.startswith("```"):
+            in_f = not in_f
+            continue
+        if in_f or not s or s.startswith("///"):
+            continue
+        ind = get_indent_level(line[: len(line) - len(line.lstrip())])
+        m_obj = TMDL_OBJECT_PATTERN.match(line)
+        if m_obj:
+            otype = m_obj.group("type").lower()
+            hdr = m_obj.group("header") or ""
+            dname = extract_tmdl_object_name(hdr) if hdr else f"({otype})"
+            while st and st[-1][0] >= ind:
+                st.pop()
+            st.append((ind, otype, dname.lower(), dname))
+        else:
+            while st and st[-1][0] >= ind:
+                st.pop()
+    return st
+
+
 def parse_tmdl_blocks_and_existing_objects(
     lines: List[str],
 ) -> Tuple[List[ConflictBlock], Dict[Tuple[Tuple[str, str], ...], List[ParsedIDLine]]]:
@@ -329,19 +365,27 @@ def parse_tmdl_blocks_and_existing_objects(
 
             if sep_idx is not None and end_idx is not None:
                 head_end = base_idx if base_idx is not None else sep_idx
-                conflicts.append(
-                    ConflictBlock(
-                        start_line=i,
-                        base_line=base_idx,
-                        sep_line=sep_idx,
-                        end_line=end_idx,
-                        head_ref=head_ref,
-                        incoming_ref=inc_ref,
-                        head_indices=list(range(i + 1, head_end)),
-                        inc_indices=list(range(sep_idx + 1, end_idx)),
-                        enclosing_stack=list(stack),
-                    )
+                cblk = ConflictBlock(
+                    start_line=i,
+                    base_line=base_idx,
+                    sep_line=sep_idx,
+                    end_line=end_idx,
+                    head_ref=head_ref,
+                    incoming_ref=inc_ref,
+                    head_indices=list(range(i + 1, head_end)),
+                    inc_indices=list(range(sep_idx + 1, end_idx)),
+                    enclosing_stack=list(stack),
                 )
+                conflicts.append(cblk)
+                h_st = _advance_stack_on_slice(stack, lines, cblk.head_indices)
+                i_st = _advance_stack_on_slice(stack, lines, cblk.inc_indices)
+                common: List[Tuple[int, str, str, str]] = []
+                for hs, is_ in zip(h_st, i_st):
+                    if (hs[0], hs[1], hs[2]) == (is_[0], is_[1], is_[2]):
+                        common.append(hs)
+                    else:
+                        break
+                stack = common
                 i = end_idx + 1
                 continue
 
@@ -2888,6 +2932,633 @@ def process_merge_culture_files(
         print(f"  {CLR_GREEN}[SAVED]{CLR_RESET} {file_path}")
 
 
+HEALTH_TMDL_OBJ_PATTERN = re.compile(
+    r"^(?P<indent>\s*)(?P<type>table|column|measure|partition|hierarchy|level|"
+    r"variation|relationship|role|calculationGroup|calculationItem|perspective|"
+    r"cultureInfo|culture|calendar|model)(?:\s+(?P<header>.+))?$",
+    re.IGNORECASE,
+)
+
+HEALTH_KNOWN_BOOL_FLAGS = {
+    "ishidden",
+    "isdefault",
+    "iskey",
+    "isnullable",
+    "isnameinferred",
+    "isdatatypeinferred",
+    "isavailableinmdx",
+    "isdefaultlabel",
+    "isdefaultimage",
+    "isunique",
+    "keepuniquerows",
+    "legacyredirects",
+    "returnerrorvaluesasnull",
+    "discourageimplicitmeasures",
+    "isprivate",
+    "showasvariationsonly",
+}
+
+_H_PROP_COLON_RE = re.compile(r"^(?P<key>[A-Za-z_][A-Za-z0-9_]*)\s*:\s*(?P<val>.*)$")
+_H_PROP_EQ_RE = re.compile(r"^(?P<key>[A-Za-z_][A-Za-z0-9_]*)\s*=\s*(?P<val>.*)$")
+_H_CHANGED_PROP_RE = re.compile(r"^changedProperty\s*=\s*(?P<name>.+)$", re.IGNORECASE)
+_H_ANNOTATION_RE = re.compile(r"^annotation\s+(?P<name>[^=\s]+)(?:\s*=\s*(?P<val>.*))?$", re.IGNORECASE)
+_H_EXT_PROP_RE = re.compile(r"^extendedProperty\s+(?P<name>[^=\s]+)(?:\s*=\s*(?P<val>.*))?$", re.IGNORECASE)
+_H_REF_RE = re.compile(r"^ref\s+(?P<kind>table|cultureInfo|role|expression|perspective)\s+(?P<name>.+)$", re.IGNORECASE)
+
+
+@dataclass
+class HealthPropertyEntry:
+    key: Tuple[str, str]
+    raw_key: str
+    value: str
+    start_line: int
+    end_line: int
+    lines: List[str]
+
+
+@dataclass
+class HealthScopeNode:
+    obj_type: str
+    name: str
+    indent: int
+    start_line: int
+    end_line: int
+    header_has_eq: bool = False
+    properties: List[HealthPropertyEntry] = field(default_factory=list)
+    children: List["HealthScopeNode"] = field(default_factory=list)
+    parent: Optional["HealthScopeNode"] = None
+
+    @property
+    def breadcrumb(self) -> str:
+        parts: List[str] = []
+        cur: Optional[HealthScopeNode] = self
+        while cur is not None and cur.obj_type != "file":
+            label = f"{cur.obj_type} '{cur.name}'" if cur.name else cur.obj_type
+            parts.append(label)
+            cur = cur.parent
+        return " -> ".join(reversed(parts)) if parts else "(file root)"
+
+
+@dataclass
+class ProjectCatalog:
+    tables_and_hierarchies: Dict[str, Set[str]] = field(default_factory=dict)
+    table_names: Set[str] = field(default_factory=set)
+    relationship_ids: Set[str] = field(default_factory=set)
+
+
+def _unquote_tmdl_name(raw: str) -> str:
+    s = raw.strip()
+    if len(s) >= 2 and s[0] == "'" and s[-1] == "'":
+        return s[1:-1].replace("''", "'")
+    if len(s) >= 2 and s[0] == '"' and s[-1] == '"':
+        return s[1:-1]
+    if len(s) >= 2 and s[0] == "`" and s[-1] == "`":
+        return s[1:-1]
+    return s
+
+
+def _extract_health_tmdl_name(header_str: str) -> Tuple[str, bool]:
+    """Returns (unquoted_name, header_contains_assignment_outside_quotes)."""
+    if not header_str:
+        return "", False
+    in_sq = False
+    in_dq = False
+    split_pos = None
+    i = 0
+    while i < len(header_str):
+        ch = header_str[i]
+        if ch == "'" and not in_dq:
+            if in_sq and i + 1 < len(header_str) and header_str[i + 1] == "'":
+                i += 2
+                continue
+            in_sq = not in_sq
+        elif ch == '"' and not in_sq:
+            in_dq = not in_dq
+        elif ch == "=" and not in_sq and not in_dq:
+            split_pos = i
+            break
+        i += 1
+    if split_pos is not None:
+        return _unquote_tmdl_name(header_str[:split_pos].strip()), True
+    return _unquote_tmdl_name(header_str.strip()), False
+
+
+def _parse_tmdl_dot_ref(ref_str: str) -> Tuple[Optional[str], Optional[str]]:
+    """Parses `Table.Hierarchy` or `'Table Name'.'Hierarchy Name'`."""
+    s = ref_str.strip()
+    if not s:
+        return None, None
+    in_sq = False
+    dot_pos = None
+    i = 0
+    while i < len(s):
+        ch = s[i]
+        if ch == "'":
+            if in_sq and i + 1 < len(s) and s[i + 1] == "'":
+                i += 2
+                continue
+            in_sq = not in_sq
+        elif ch == "." and not in_sq:
+            dot_pos = i
+            break
+        i += 1
+    if dot_pos is None:
+        return None, None
+    t_name = _unquote_tmdl_name(s[:dot_pos])
+    h_name = _unquote_tmdl_name(s[dot_pos + 1 :])
+    return (t_name or None), (h_name or None)
+
+
+def build_project_catalog(tmdl_files: List[Path]) -> ProjectCatalog:
+    """Indexes all tables, hierarchies, and relationship IDs across the PBIP project."""
+    cat = ProjectCatalog()
+    for fp in tmdl_files:
+        try:
+            raw = fp.read_bytes()
+            text = (raw[3:] if raw.startswith(b"\xef\xbb\xbf") else raw).decode("utf-8")
+            lines = text.splitlines(keepends=True)
+        except Exception:
+            continue
+        cur_table: Optional[str] = None
+        in_fence = False
+        for line in lines:
+            st = line.strip()
+            if st.startswith("```"):
+                in_fence = not in_fence
+                continue
+            if in_fence or not st or st.startswith("///"):
+                continue
+            if st.startswith(("<<<<<<<", "=======", ">>>>>>>", "|||||||")):
+                continue
+            m = HEALTH_TMDL_OBJ_PATTERN.match(line)
+            if not m:
+                continue
+            otype = m.group("type").lower()
+            oname, _ = _extract_health_tmdl_name(m.group("header") or "")
+            if otype == "table" and oname:
+                cur_table = oname.lower()
+                cat.table_names.add(cur_table)
+                cat.tables_and_hierarchies.setdefault(cur_table, set())
+            elif otype == "hierarchy" and oname and cur_table:
+                cat.tables_and_hierarchies.setdefault(cur_table, set()).add(oname.lower())
+            elif otype == "relationship" and oname:
+                cat.relationship_ids.add(oname.lower())
+    return cat
+
+
+def _looks_like_health_prop_line(stripped: str) -> bool:
+    if (
+        _H_CHANGED_PROP_RE.match(stripped)
+        or _H_ANNOTATION_RE.match(stripped)
+        or _H_EXT_PROP_RE.match(stripped)
+        or _H_REF_RE.match(stripped)
+        or _H_PROP_COLON_RE.match(stripped)
+    ):
+        return True
+    if re.match(r"^[A-Za-z_][A-Za-z0-9_]*$", stripped) and stripped.lower() in HEALTH_KNOWN_BOOL_FLAGS:
+        return True
+    m_eq = _H_PROP_EQ_RE.match(stripped)
+    return bool(m_eq and m_eq.group("key").lower() in ("source", "expression", "filterexpression", "linguisticmetadata"))
+
+
+def parse_tmdl_scope_tree(lines: List[str]) -> Tuple[HealthScopeNode, bool]:
+    """
+    Parses a .tmdl file into a hierarchical tree of HealthScopeNodes with properties,
+    skipping DAX/M expression blocks and detecting unresolved Git conflict markers.
+    """
+    n = len(lines)
+    root = HealthScopeNode(obj_type="file", name="", indent=-1, start_line=-1, end_line=n)
+    stack: List[HealthScopeNode] = [root]
+
+    has_conflicts = any(l.strip().startswith(("<<<<<<<", "=======", ">>>>>>>")) for l in lines)
+    in_fence = False
+    in_expr_body = False
+    expr_owner_indent = -1
+    in_multiline_prop: Optional[HealthPropertyEntry] = None
+    multiline_prop_indent = -1
+
+    i = 0
+    while i < n:
+        line = lines[i]
+        stripped = line.strip()
+
+        if "```" in stripped:
+            if stripped.count("```") % 2 == 1:
+                in_fence = not in_fence
+            if in_multiline_prop is not None:
+                in_multiline_prop.lines.append(line)
+                in_multiline_prop.end_line = i + 1
+            i += 1
+            continue
+
+        if in_fence:
+            if in_multiline_prop is not None:
+                in_multiline_prop.lines.append(line)
+                in_multiline_prop.end_line = i + 1
+            i += 1
+            continue
+
+        if not stripped:
+            if in_multiline_prop is not None:
+                k = i + 1
+                deeper = False
+                while k < n:
+                    ks = lines[k].strip()
+                    if ks:
+                        kws = lines[k][: len(lines[k]) - len(lines[k].lstrip())]
+                        if get_indent_level(kws) > multiline_prop_indent:
+                            deeper = True
+                        break
+                    k += 1
+                if deeper:
+                    in_multiline_prop.lines.append(line)
+                    in_multiline_prop.end_line = i + 1
+                else:
+                    in_multiline_prop = None
+            i += 1
+            continue
+
+        if stripped.startswith("///"):
+            i += 1
+            continue
+
+        ws = line[: len(line) - len(line.lstrip())]
+        ind = get_indent_level(ws)
+
+        if in_multiline_prop is not None:
+            if ind > multiline_prop_indent:
+                in_multiline_prop.lines.append(line)
+                in_multiline_prop.end_line = i + 1
+                i += 1
+                continue
+            in_multiline_prop = None
+
+        if in_expr_body:
+            if ind <= expr_owner_indent or HEALTH_TMDL_OBJ_PATTERN.match(line):
+                in_expr_body = False
+            elif _looks_like_health_prop_line(stripped) and ind <= expr_owner_indent + 4:
+                in_expr_body = False
+            else:
+                i += 1
+                continue
+
+        while len(stack) > 1 and stack[-1].indent >= ind:
+            closed = stack.pop()
+            closed.end_line = i
+
+        m_obj = HEALTH_TMDL_OBJ_PATTERN.match(line)
+        if m_obj:
+            otype = m_obj.group("type").lower()
+            hdr = m_obj.group("header") or ""
+            oname, has_eq = _extract_health_tmdl_name(hdr)
+            node = HealthScopeNode(
+                obj_type=otype,
+                name=oname,
+                indent=ind,
+                start_line=i,
+                end_line=n,
+                header_has_eq=has_eq,
+                parent=stack[-1],
+            )
+            stack[-1].children.append(node)
+            stack.append(node)
+
+            if has_eq:
+                rhs = hdr.split("=", 1)[1].strip() if "=" in hdr else ""
+                if not rhs or rhs.endswith(("=", "(", "{", ",")):
+                    in_expr_body = True
+                    expr_owner_indent = ind
+                elif otype in ("measure", "column", "expression", "calculationitem", "partition"):
+                    k = i + 1
+                    while k < n and not lines[k].strip():
+                        k += 1
+                    if k < n:
+                        ks = lines[k].strip()
+                        kws = lines[k][: len(lines[k]) - len(lines[k].lstrip())]
+                        if get_indent_level(kws) > ind and not HEALTH_TMDL_OBJ_PATTERN.match(lines[k]) and not _looks_like_health_prop_line(ks):
+                            in_expr_body = True
+                            expr_owner_indent = ind
+            i += 1
+            continue
+
+        parent_node = stack[-1]
+        entry: Optional[HealthPropertyEntry] = None
+        is_multiline_start = False
+
+        if (m_ch := _H_CHANGED_PROP_RE.match(stripped)):
+            pname = m_ch.group("name").strip()
+            entry = HealthPropertyEntry(("changedproperty", pname.lower()), f"changedProperty = {pname}", stripped, i, i + 1, [line])
+        elif (m_an := _H_ANNOTATION_RE.match(stripped)):
+            aname = _unquote_tmdl_name(m_an.group("name"))
+            entry = HealthPropertyEntry(("annotation", aname.lower()), f"annotation {aname}", (m_an.group("val") or "").strip(), i, i + 1, [line])
+            is_multiline_start = True
+        elif (m_ex := _H_EXT_PROP_RE.match(stripped)):
+            ename = _unquote_tmdl_name(m_ex.group("name"))
+            entry = HealthPropertyEntry(("extendedproperty", ename.lower()), f"extendedProperty {ename}", (m_ex.group("val") or "").strip(), i, i + 1, [line])
+            is_multiline_start = True
+        elif (m_ref := _H_REF_RE.match(stripped)):
+            rk = m_ref.group("kind").lower()
+            rn = _unquote_tmdl_name(m_ref.group("name"))
+            entry = HealthPropertyEntry(("ref", f"{rk}:{rn.lower()}"), f"ref {rk}", rn, i, i + 1, [line])
+        elif (m_col := _H_PROP_COLON_RE.match(stripped)):
+            k_raw = m_col.group("key")
+            entry = HealthPropertyEntry(("prop", k_raw.lower()), k_raw, m_col.group("val").strip(), i, i + 1, [line])
+            is_multiline_start = True
+        elif (m_eq := _H_PROP_EQ_RE.match(stripped)):
+            k_raw = m_eq.group("key")
+            entry = HealthPropertyEntry(("prop", k_raw.lower()), k_raw, m_eq.group("val").strip(), i, i + 1, [line])
+            is_multiline_start = True
+        elif re.match(r"^[A-Za-z_][A-Za-z0-9_]*$", stripped) and stripped.lower() in HEALTH_KNOWN_BOOL_FLAGS:
+            entry = HealthPropertyEntry(("flag", stripped.lower()), stripped, stripped.lower(), i, i + 1, [line])
+
+        if entry is not None:
+            parent_node.properties.append(entry)
+            if is_multiline_start:
+                in_multiline_prop = entry
+                multiline_prop_indent = ind
+
+        i += 1
+
+    while len(stack) > 1:
+        closed = stack.pop()
+        closed.end_line = n
+
+    return root, has_conflicts
+
+
+def score_variation_candidate(prop: HealthPropertyEntry, catalog: ProjectCatalog) -> Tuple[bool, str]:
+    """Validates `defaultHierarchy` / `relationship` against the project catalog."""
+    k = prop.key[1]
+    if k == "defaulthierarchy":
+        t_name, h_name = _parse_tmdl_dot_ref(prop.value)
+        if not t_name or not h_name:
+            return False, "invalid Table.Hierarchy syntax"
+        tn_l, hn_l = t_name.lower(), h_name.lower()
+        if tn_l in catalog.tables_and_hierarchies:
+            if hn_l in catalog.tables_and_hierarchies[tn_l]:
+                return True, f"EXISTS on disk ({t_name}.tmdl -> hierarchy '{h_name}')"
+            return True, f"table '{t_name}' exists on disk (hierarchy '{h_name}' not listed)"
+        if catalog.table_names:
+            return False, f"MISSING table '{t_name}' on disk"
+        return False, ""
+    if k == "relationship":
+        rid = _unquote_tmdl_name(prop.value).lower()
+        if rid in catalog.relationship_ids:
+            return True, "EXISTS in relationships.tmdl"
+        if catalog.relationship_ids:
+            return False, "MISSING in relationships.tmdl"
+        return False, ""
+    return False, ""
+
+
+def _collapse_excessive_blank_lines(lines: List[str], eol: str) -> List[str]:
+    out: List[str] = []
+    blank_run = 0
+    for l in lines:
+        if not l.strip():
+            blank_run += 1
+            if blank_run <= 1:
+                out.append(eol if l.endswith("\n") else l)
+        else:
+            blank_run = 0
+            out.append(l)
+    return out
+
+
+def process_tmdl_health(
+    target_files: List[Path],
+    dry_run: bool,
+    auto_fix: bool,
+    keep_pref: str,
+    validate_variations: bool,
+    stats: Stats,
+) -> None:
+    """
+    Option 4: Scans .tmdl files for DuplicatedProperty (`defaultHierarchy`, `relationship`,
+    `isDefault`, `formatString`, etc.) and DuplicatedObject parsing errors, fixing them
+    with catalog-aware recommendations (checking LocalDateTable_* and relationships.tmdl).
+    """
+    tmdl_files = [fp for fp in target_files if fp.suffix.lower() == ".tmdl"]
+    catalog = build_project_catalog(tmdl_files)
+
+    print("\n" + CLR_CYAN + "=" * 80 + CLR_RESET)
+    print(f"{CLR_BOLD}  PBIP TMDL DuplicatedProperty & Health Fixer (Option 4){CLR_RESET}")
+    if dry_run:
+        print(f"  {CLR_YELLOW}[DRY-RUN MODE] No files will be modified.{CLR_RESET}")
+    print(f"  Indexed {len(tmdl_files)} .tmdl file(s) | {len(catalog.table_names)} table(s) | {len(catalog.relationship_ids)} relationship(s)")
+    print(CLR_CYAN + "=" * 80 + CLR_RESET)
+
+    global_choice: Optional[str] = keep_pref if auto_fix else None
+
+    for file_path in tmdl_files:
+        try:
+            raw_bytes = file_path.read_bytes()
+        except Exception:
+            stats.files_skipped_binary += 1
+            continue
+
+        has_bom = raw_bytes.startswith(b"\xef\xbb\xbf")
+        try:
+            content = (raw_bytes[3:] if has_bom else raw_bytes).decode("utf-8")
+        except UnicodeDecodeError:
+            stats.files_skipped_binary += 1
+            continue
+
+        stats.files_scanned += 1
+        lines = content.splitlines(keepends=True)
+        eol = detect_file_eol(lines)
+        root, has_conflicts = parse_tmdl_scope_tree(lines)
+
+        if has_conflicts:
+            stats.files_with_conflicts += 1
+            stats.health_files_with_git_conflicts += 1
+            print(
+                f"\n{CLR_YELLOW}[SKIPPED - GIT CONFLICTS PRESENT]{CLR_RESET} {file_path}: "
+                f"Resolve <<<<<<< markers first (Option 1 / Option 2)."
+            )
+            continue
+
+        lines_to_delete: Set[int] = set()
+        header_printed = False
+
+        def ensure_header() -> None:
+            nonlocal header_printed
+            if not header_printed:
+                print(f"\n{CLR_BOLD}File: {file_path}{CLR_RESET}")
+                header_printed = True
+
+        def walk_scope(node: HealthScopeNode) -> None:
+            nonlocal global_choice
+
+            props_by_key: Dict[Tuple[str, str], List[HealthPropertyEntry]] = {}
+            for p in node.properties:
+                props_by_key.setdefault(p.key, []).append(p)
+
+            for _, p_list in props_by_key.items():
+                if len(p_list) <= 1:
+                    continue
+                norm_bodies = [tuple(l.strip() for l in p.lines) for p in p_list]
+                if len(set(norm_bodies)) == 1:
+                    ensure_header()
+                    for dup_p in p_list[1:]:
+                        for li in range(dup_p.start_line, dup_p.end_line):
+                            lines_to_delete.add(li)
+                    stats.health_exact_dups_fixed += len(p_list) - 1
+                    action_word = "Would auto-dedup" if dry_run else "Auto-deduped"
+                    print(
+                        f"  {CLR_GREEN}[EXACT DUPLICATE FIXED]{CLR_RESET} {node.breadcrumb} -> "
+                        f"`{p_list[0].raw_key}` appeared {len(p_list)}x (lines {', '.join(str(x.start_line + 1) for x in p_list)}): "
+                        f"{action_word} keeping line {p_list[0].start_line + 1}."
+                    )
+                    continue
+
+                stats.health_diff_dups_found += 1
+                ensure_header()
+                scored = [score_variation_candidate(p, catalog) for p in p_list]
+                rec_idx: Optional[int] = next((idx for idx, (ok, _) in enumerate(scored) if ok), None)
+
+                print(
+                    f"\n  {CLR_RED}[DUPLICATED PROPERTY]{CLR_RESET} {node.breadcrumb}\n"
+                    f"    Property `{p_list[0].raw_key}` appears {len(p_list)} times with DIFFERENT values:"
+                )
+                for idx_p, (p_obj, (ok, note)) in enumerate(zip(p_list, scored), 1):
+                    badge = f" {CLR_GREEN}[RECOMMENDED: {note}]{CLR_RESET}" if ok else (f" {CLR_RED}[{note}]{CLR_RESET}" if note else "")
+                    print(f"      {idx_p} - Line {p_obj.start_line + 1}: {' '.join(l.strip() for l in p_obj.lines)}{badge}")
+
+                if dry_run:
+                    continue
+
+                keep_idx: Optional[int] = None
+                if global_choice == "recommended":
+                    keep_idx = rec_idx if rec_idx is not None else 0
+                    lbl = "[AUTO-RECOMMENDED]" if rec_idx is not None else "[AUTO-FIRST]"
+                    print(f"    {CLR_GREEN}{lbl}{CLR_RESET} Keeping option {keep_idx + 1} (line {p_list[keep_idx].start_line + 1}).")
+                elif global_choice == "first":
+                    keep_idx = 0
+                    print(f"    {CLR_GREEN}[AUTO-FIRST]{CLR_RESET} Keeping option 1 (line {p_list[0].start_line + 1}).")
+                elif global_choice == "last":
+                    keep_idx = len(p_list) - 1
+                    print(f"    {CLR_GREEN}[AUTO-LAST]{CLR_RESET} Keeping option {keep_idx + 1} (line {p_list[keep_idx].start_line + 1}).")
+                else:
+                    rec_hint = f", r = Recommended (#{rec_idx + 1})" if rec_idx is not None else ""
+                    while True:
+                        ans = input(
+                            f"    Choose which to KEEP (1-{len(p_list)}{rec_hint}, 1A = Always 1st, 2A = Always 2nd, rA = Always Recommended, s = Skip): "
+                        ).strip().lower()
+                        if ans in ("s", "skip"):
+                            keep_idx = None
+                            break
+                        if ans == "r" and rec_idx is not None:
+                            keep_idx = rec_idx
+                            break
+                        if ans == "ra":
+                            global_choice = "recommended"
+                            keep_idx = rec_idx if rec_idx is not None else 0
+                            break
+                        if ans == "1a":
+                            global_choice = "first"
+                            keep_idx = 0
+                            break
+                        if ans == "2a":
+                            global_choice = "last"
+                            keep_idx = len(p_list) - 1
+                            break
+                        if ans.isdigit() and 1 <= int(ans) <= len(p_list):
+                            keep_idx = int(ans) - 1
+                            break
+                        print(f"    Invalid input. Enter 1-{len(p_list)}, r, 1A, 2A, rA, or s.")
+
+                if keep_idx is None:
+                    stats.health_diff_dups_skipped += 1
+                    print(f"    {CLR_YELLOW}Skipped.{CLR_RESET}")
+                    continue
+
+                for idx_p, p_obj in enumerate(p_list):
+                    if idx_p != keep_idx:
+                        for li in range(p_obj.start_line, p_obj.end_line):
+                            lines_to_delete.add(li)
+                stats.health_diff_dups_fixed += 1
+                print(f"    {CLR_GREEN}[FIXED]{CLR_RESET} Kept line {p_list[keep_idx].start_line + 1} and removed {len(p_list) - 1} duplicate(s).")
+
+            if validate_variations and node.obj_type == "variation":
+                for p in node.properties:
+                    if p.key[1] in ("defaulthierarchy", "relationship") and p.start_line not in lines_to_delete:
+                        ok, note = score_variation_candidate(p, catalog)
+                        if not ok and note.startswith("MISSING"):
+                            stats.health_broken_variation_refs += 1
+                            ensure_header()
+                            print(
+                                f"  {CLR_YELLOW}[BROKEN VARIATION REF]{CLR_RESET} {node.breadcrumb} (line {p.start_line + 1}): "
+                                f"`{p.raw_key}: {p.value}` -> {note}"
+                            )
+
+            children_by_key: Dict[Tuple[str, str], List[HealthScopeNode]] = {}
+            for ch in node.children:
+                if ch.name:
+                    children_by_key.setdefault((ch.obj_type.lower(), ch.name.lower()), []).append(ch)
+
+            for (c_type, _), ch_list in children_by_key.items():
+                if len(ch_list) <= 1:
+                    continue
+                stats.health_dup_objects_found += 1
+                ensure_header()
+                bodies = [tuple(l.strip() for l in lines[c.start_line : c.end_line] if l.strip()) for c in ch_list]
+                if len(set(bodies)) == 1:
+                    for dup_c in ch_list[1:]:
+                        for li in range(dup_c.start_line, dup_c.end_line):
+                            lines_to_delete.add(li)
+                    stats.health_dup_objects_fixed += 1
+                    print(
+                        f"  {CLR_GREEN}[EXACT DUPLICATE OBJECT FIXED]{CLR_RESET} {node.breadcrumb} -> "
+                        f"{c_type} '{ch_list[0].name}' appeared {len(ch_list)}x (identical): kept lines {ch_list[0].start_line + 1}-{ch_list[0].end_line}."
+                    )
+                else:
+                    print(
+                        f"\n  {CLR_RED}[DUPLICATE OBJECT]{CLR_RESET} {node.breadcrumb} -> "
+                        f"{c_type} '{ch_list[0].name}' appears {len(ch_list)} times:"
+                    )
+                    for idx_c, ch_obj in enumerate(ch_list, 1):
+                        print(f"      {idx_c} - Lines {ch_obj.start_line + 1}-{ch_obj.end_line}")
+                    if dry_run:
+                        continue
+                    if auto_fix:
+                        keep_c = 0 if keep_pref != "last" else len(ch_list) - 1
+                    else:
+                        while True:
+                            ans = input(f"    Choose which {c_type} '{ch_list[0].name}' to KEEP (1-{len(ch_list)}, or s = Skip): ").strip().lower()
+                            if ans in ("s", "skip"):
+                                keep_c = -1
+                                break
+                            if ans.isdigit() and 1 <= int(ans) <= len(ch_list):
+                                keep_c = int(ans) - 1
+                                break
+                            print(f"    Invalid input. Enter 1-{len(ch_list)} or s.")
+                    if keep_c < 0:
+                        stats.health_dup_objects_skipped += 1
+                    else:
+                        for idx_c, ch_obj in enumerate(ch_list):
+                            if idx_c != keep_c:
+                                for li in range(ch_obj.start_line, ch_obj.end_line):
+                                    lines_to_delete.add(li)
+                        stats.health_dup_objects_fixed += 1
+                        print(f"    {CLR_GREEN}[FIXED]{CLR_RESET} Kept occurrence #{keep_c + 1} of {c_type} '{ch_list[0].name}'.")
+
+            for ch in node.children:
+                walk_scope(ch)
+
+        walk_scope(root)
+
+        if lines_to_delete and not dry_run:
+            new_lines = [line for idx, line in enumerate(lines) if idx not in lines_to_delete]
+            cleaned = _collapse_excessive_blank_lines(new_lines, eol)
+            encoded = "".join(cleaned).encode("utf-8")
+            if has_bom:
+                encoded = b"\xef\xbb\xbf" + encoded
+            file_path.write_bytes(encoded)
+            stats.files_modified += 1
+            print(f"  {CLR_GREEN}[SAVED]{CLR_RESET} {file_path}")
+
+
 def print_summary(stats: Stats, dry_run: bool, mode: str = "both") -> None:
     print("\n" + CLR_CYAN + "=" * 80 + CLR_RESET)
     print(CLR_BOLD + ("  DRY-RUN SUMMARY" if dry_run else "  FINAL SUMMARY") + CLR_RESET)
@@ -2905,6 +3576,17 @@ def print_summary(stats: Stats, dry_run: bool, mode: str = "both") -> None:
         if not dry_run:
             print(f"  Culture files merged           : {stats.culture_files_merged}")
             print(f"  Culture files skipped          : {stats.culture_files_skipped}")
+    elif mode == "tmdl_health":
+        print(f"  Exact duplicate props fixed    : {stats.health_exact_dups_fixed}")
+        print(f"  Differing duplicate props found: {stats.health_diff_dups_found}")
+        if not dry_run:
+            print(f"  Differing duplicate props fixed: {stats.health_diff_dups_fixed}")
+            print(f"  Differing duplicate props skip : {stats.health_diff_dups_skipped}")
+        print(f"  Duplicate sibling objects found: {stats.health_dup_objects_found}")
+        if not dry_run:
+            print(f"  Duplicate sibling objects fixed: {stats.health_dup_objects_fixed}")
+            print(f"  Duplicate sibling objects skip : {stats.health_dup_objects_skipped}")
+        print(f"  Broken variation refs found    : {stats.health_broken_variation_refs}")
     else:
         print(f"  Matched ID conflicts found     : {stats.id_matches_found}")
         if not dry_run:
@@ -2917,19 +3599,20 @@ def print_summary(stats: Stats, dry_run: bool, mode: str = "both") -> None:
 
 
 def choose_menu_option() -> Optional[str]:
-    """Returns ('both'|'merge_columns'|'merge_cultures'|'lineage'|'logical_id'|'dry_run') or None to exit."""
+    """Returns ('both'|'merge_columns'|'merge_cultures'|'tmdl_health'|'lineage'|'logical_id'|'dry_run') or None to exit."""
     print("\n" + CLR_CYAN + "=" * 80 + CLR_RESET)
-    print(CLR_BOLD + "  Power BI PBIP LineageTag, LogicalId, Column & Culture Merge Resolver" + CLR_RESET)
+    print(CLR_BOLD + "  Power BI PBIP LineageTag, LogicalId, Column, Culture & TMDL Health Resolver" + CLR_RESET)
     print(CLR_CYAN + "=" * 80 + CLR_RESET)
     print("  1 - Fix All Lineage & Logical IDs First (sync matching IDs, keep additions/conflicts)")
     print("  2 - Merge TMDL Column/Table Additions & Resolve Conflicts (both sides, no duplicates)")
     print("  3 - Fix Culture Files (en-US.tmdl / cultures/*.tmdl — deep merge linguisticMetadata from both sides)")
-    print("  4 - Fix LineageTags Only (lineageTag, sourceLineageTag)")
-    print("  5 - Fix LogicalIds Only (logicalId, sourceLogicalId)")
-    print("  6 - Dry-Run Preview (Scan & report ID + Column + Culture conflicts without modifying files)")
-    print("  7 - Exit")
+    print("  4 - Fix TMDL Duplicated Properties & Objects (defaultHierarchy, relationship, isDefault, etc.)")
+    print("  5 - Fix LineageTags Only (lineageTag, sourceLineageTag)")
+    print("  6 - Fix LogicalIds Only (logicalId, sourceLogicalId)")
+    print("  7 - Dry-Run Preview (Scan ID + Column + Culture + TMDL Duplicate issues without modifying files)")
+    print("  8 - Exit")
     while True:
-        choice = input("Enter option (1, 2, 3, 4, 5, 6, or 7): ").strip()
+        choice = input("Enter option (1, 2, 3, 4, 5, 6, 7, or 8): ").strip()
         if choice == "1":
             return "both"
         if choice == "2":
@@ -2937,25 +3620,27 @@ def choose_menu_option() -> Optional[str]:
         if choice == "3":
             return "merge_cultures"
         if choice == "4":
-            return "lineage"
+            return "tmdl_health"
         if choice == "5":
-            return "logical_id"
+            return "lineage"
         if choice == "6":
-            return "dry_run"
+            return "logical_id"
         if choice == "7":
+            return "dry_run"
+        if choice == "8":
             return None
-        print("Invalid input. Please enter 1, 2, 3, 4, 5, 6, or 7.")
+        print("Invalid input. Please enter 1, 2, 3, 4, 5, 6, 7, or 8.")
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(
-        description="Sync LineageTag & LogicalId conflicts first, merge TMDL column additions, and deep-merge en-US.tmdl culture files."
+        description="Sync LineageTag & LogicalId conflicts first, merge TMDL column additions, deep-merge en-US.tmdl culture files, and fix TMDL DuplicatedProperty errors."
     )
     parser.add_argument("path", nargs="?", help="Path to PBIP project folder or file.")
     parser.add_argument(
         "--mode",
-        choices=["both", "merge_columns", "merge_cultures", "lineage", "logical_id"],
-        help="Mode: 'both' (IDs first), 'merge_columns', 'merge_cultures' (en-US.tmdl), 'lineage', or 'logical_id'.",
+        choices=["both", "merge_columns", "merge_cultures", "tmdl_health", "lineage", "logical_id"],
+        help="Mode: 'both' (IDs first), 'merge_columns', 'merge_cultures' (en-US.tmdl), 'tmdl_health' (DuplicatedProperty/Object), 'lineage', or 'logical_id'.",
     )
     parser.add_argument(
         "--accept",
@@ -2965,7 +3650,13 @@ def main() -> None:
     parser.add_argument(
         "--auto-merge",
         action="store_true",
-        help="Automatically merge compatible TMDL column or culture additions without confirmation.",
+        help="Automatically merge/fix compatible TMDL column, culture additions, or duplicate properties without confirmation.",
+    )
+    parser.add_argument(
+        "--keep",
+        choices=["recommended", "first", "last"],
+        default="recommended",
+        help="For '--mode tmdl_health --auto-merge', which duplicate to keep (default: recommended).",
     )
     parser.add_argument(
         "--dry-run",
@@ -3002,6 +3693,15 @@ def main() -> None:
             process_merge_columns(target_files, args.dry_run, args.accept, args.auto_merge, stats)
         elif mode == "merge_cultures":
             process_merge_culture_files(target_files, args.dry_run, args.accept, args.auto_merge, stats)
+        elif mode == "tmdl_health":
+            process_tmdl_health(
+                target_files,
+                dry_run=args.dry_run,
+                auto_fix=args.auto_merge,
+                keep_pref=args.keep,
+                validate_variations=True,
+                stats=stats,
+            )
         else:
             process_files(target_files, mode, args.dry_run, args.accept, stats)
         print_summary(stats, args.dry_run, mode=mode)
@@ -3025,12 +3725,18 @@ def main() -> None:
             stats_cult = Stats()
             process_merge_culture_files(target_files, True, None, False, stats_cult)
             print_summary(stats_cult, True, mode="merge_cultures")
+            stats_health = Stats()
+            process_tmdl_health(target_files, True, False, "recommended", True, stats_health)
+            print_summary(stats_health, True, mode="tmdl_health")
         elif sel == "merge_columns":
             process_merge_columns(target_files, False, None, False, stats)
             print_summary(stats, False, mode="merge_columns")
         elif sel == "merge_cultures":
             process_merge_culture_files(target_files, False, None, False, stats)
             print_summary(stats, False, mode="merge_cultures")
+        elif sel == "tmdl_health":
+            process_tmdl_health(target_files, False, False, "recommended", True, stats)
+            print_summary(stats, False, mode="tmdl_health")
         else:
             process_files(target_files, sel, False, None, stats)
             print_summary(stats, False, mode=sel)
