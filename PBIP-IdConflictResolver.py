@@ -1179,19 +1179,63 @@ def parse_columns_from_slice(
     return True, columns
 
 
+def split_slice_enclosing_and_sibling(
+    lines: List[str],
+    indices: List[int],
+    col_indent: int,
+) -> Tuple[List[int], List[int]]:
+    """
+    Splits a conflict side's line indices (inside an enclosing column at `col_indent`)
+    into:
+    - enclosing_indices: lines belonging to the enclosing column (indent > col_indent)
+    - sibling_indices: lines starting at the first sibling object header (indent <= col_indent)
+    """
+    in_fence = False
+    split_pos = len(indices)
+    for pos, idx in enumerate(indices):
+        line = lines[idx]
+        stripped = line.strip()
+        if stripped.startswith("```"):
+            in_fence = not in_fence
+            continue
+        if in_fence or not stripped or stripped.startswith("///"):
+            continue
+        ind = get_indent_level(line[: len(line) - len(line.lstrip())])
+        if ind <= col_indent:
+            # Step back to include any /// doc comments immediately preceding this sibling object
+            adj = pos
+            while adj > 0:
+                prev_s = lines[indices[adj - 1]].strip()
+                if prev_s.startswith("///"):
+                    adj -= 1
+                elif not prev_s:
+                    adj -= 1
+                else:
+                    break
+            if adj < pos and any(lines[indices[k]].strip().startswith("///") for k in range(adj, pos)):
+                split_pos = adj
+            else:
+                split_pos = pos
+            break
+    return indices[:split_pos], indices[split_pos:]
+
+
 def collect_existing_tmdl_columns(
     lines: List[str], conflicts: List[ConflictBlock]
 ) -> Tuple[
     Dict[Tuple[Tuple[str, str], str], ParsedColumnBlock],
     Dict[int, List[ColumnEntry]],
     Dict[int, int],
+    Dict[int, Tuple[int, int, List[ColumnEntry]]],
 ]:
     """
     Scans lines OUTSIDE Git conflict blocks to extract:
     1. Existing non-conflicted column blocks keyed by (table_key, norm_col_name).
     2. For each conflict block whose enclosing object is a 'column', the column's outside entries
-       (both above start_line and below end_line) to prevent any duplicate properties.
+       (above start_line and below end_line) to prevent any duplicate properties.
     3. Mapping from conflict index -> enclosing column header line index.
+    4. Mapping from conflict index -> (trailing_start, trailing_end, trailing_entries) for
+       trailing lines of the enclosing column immediately after >>>>>>>.
     """
     in_conflict_line: Set[int] = set()
     conflict_by_start: Dict[int, int] = {}
@@ -1203,6 +1247,7 @@ def collect_existing_tmdl_columns(
     existing_cols: Dict[Tuple[Tuple[str, str], str], ParsedColumnBlock] = {}
     enclosing_outside_entries: Dict[int, List[ColumnEntry]] = {}
     enclosing_col_hdr_idx: Dict[int, int] = {}
+    enclosing_trailing_info: Dict[int, Tuple[int, int, List[ColumnEntry]]] = {}
 
     current_table_key: Tuple[str, str] = ("file", "root")
     current_table_indent = -1
@@ -1252,12 +1297,12 @@ def collect_existing_tmdl_columns(
                 j = i + 1
                 outside_body_indices: List[int] = []
                 enclosed_c_indices: List[int] = []
+                hybrid_trailing_indices_by_c: Dict[int, List[int]] = {}
                 col_fence = False
                 while j < n:
                     if j in conflict_by_start:
                         c_idx = conflict_by_start[j]
                         c = conflicts[c_idx]
-                        # Check if conflict stays indented inside this column
                         inner_lines = c.head_indices + c.inc_indices
                         has_outer_obj = any(
                             lines[li].strip()
@@ -1265,9 +1310,37 @@ def collect_existing_tmdl_columns(
                             for li in inner_lines
                         )
                         if has_outer_obj:
-                            break
+                            h_enc, _ = split_slice_enclosing_and_sibling(lines, c.head_indices, col_indent)
+                            i_enc, _ = split_slice_enclosing_and_sibling(lines, c.inc_indices, col_indent)
+                            if not h_enc and not i_enc:
+                                # Pure sibling conflict starting after this column
+                                break
                         enclosed_c_indices.append(c_idx)
                         j = c.end_line + 1
+                        if has_outer_obj:
+                            # Collect any trailing lines of THIS enclosing column after >>>>>>>
+                            t_indices: List[int] = []
+                            t_fence = False
+                            while j < n:
+                                if j in in_conflict_line:
+                                    break
+                                tline = lines[j]
+                                tstrip = tline.strip()
+                                if tstrip.startswith("```"):
+                                    t_fence = not t_fence
+                                    t_indices.append(j)
+                                    j += 1
+                                    continue
+                                if not t_fence and tstrip:
+                                    tind = get_indent_level(tline[: len(tline) - len(tline.lstrip())])
+                                    if tind <= col_indent:
+                                        break
+                                t_indices.append(j)
+                                j += 1
+                            while t_indices and not lines[t_indices[-1]].strip():
+                                t_indices.pop()
+                            hybrid_trailing_indices_by_c[c_idx] = t_indices
+                            break
                         continue
 
                     if j in in_conflict_line:
@@ -1320,6 +1393,12 @@ def collect_existing_tmdl_columns(
                     for c_idx in enclosed_c_indices:
                         enclosing_outside_entries[c_idx] = outside_entries
                         enclosing_col_hdr_idx[c_idx] = hdr_idx
+                        if c_idx in hybrid_trailing_indices_by_c:
+                            t_idxs = hybrid_trailing_indices_by_c[c_idx]
+                            t_entries, _ = parse_column_entries(lines, t_idxs, found_prop_indent)
+                            t_start = conflicts[c_idx].end_line + 1
+                            t_end = (t_idxs[-1] + 1) if t_idxs else t_start
+                            enclosing_trailing_info[c_idx] = (t_start, t_end, t_entries)
                 else:
                     # Pure non-conflicted existing column
                     key = (current_table_key, o_name.lower())
@@ -1341,7 +1420,7 @@ def collect_existing_tmdl_columns(
 
         i += 1
 
-    return existing_cols, enclosing_outside_entries, enclosing_col_hdr_idx
+    return existing_cols, enclosing_outside_entries, enclosing_col_hdr_idx, enclosing_trailing_info
 
 
 def merge_column_entry_lists(
@@ -1677,7 +1756,7 @@ def process_merge_columns(
             continue
 
         stats.files_with_conflicts += 1
-        existing_cols, enclosing_outside_entries, enclosing_col_hdr_idx = collect_existing_tmdl_columns(lines, conflicts)
+        existing_cols, enclosing_outside_entries, enclosing_col_hdr_idx, enclosing_trailing_info = collect_existing_tmdl_columns(lines, conflicts)
 
         replacements: Dict[Tuple[int, int], List[str]] = {}
         existing_col_updates: Dict[Tuple[Tuple[str, str], str], ParsedColumnBlock] = {}
@@ -1808,9 +1887,21 @@ def process_merge_columns(
                 print(f"  {CLR_GREEN}[MERGED]{CLR_RESET} Resolved column '{col_disp}' conflict.")
 
             else:
-                # TYPE 2: Whole column block(s) inside conflict markers
-                head_pure, head_cols = parse_columns_from_slice(lines, conflict.head_indices, table_key)
-                inc_pure, inc_cols = parse_columns_from_slice(lines, conflict.inc_indices, table_key)
+                # TYPE 2 (or HYBRID Type 1 + Type 2): Enclosing column properties + sibling column block(s) inside conflict markers
+                if enclosing_is_column:
+                    col_indent = conflict.enclosing_stack[-1][0]
+                    col_disp = conflict.enclosing_stack[-1][3]
+                    head_enc_idx, head_sib_idx = split_slice_enclosing_and_sibling(lines, conflict.head_indices, col_indent)
+                    inc_enc_idx, inc_sib_idx = split_slice_enclosing_and_sibling(lines, conflict.inc_indices, col_indent)
+                    if not head_enc_idx and not inc_enc_idx:
+                        enclosing_is_column = False
+                else:
+                    col_disp = ""
+                    head_enc_idx, head_sib_idx = [], conflict.head_indices
+                    inc_enc_idx, inc_sib_idx = [], conflict.inc_indices
+
+                head_pure, head_cols = parse_columns_from_slice(lines, head_sib_idx, table_key)
+                inc_pure, inc_cols = parse_columns_from_slice(lines, inc_sib_idx, table_key)
 
                 if not head_pure or not inc_pure or (not head_cols and not inc_cols):
                     stats.blocks_untouched_other += 1
@@ -1819,6 +1910,36 @@ def process_merge_columns(
                         f"(lines {conflict.start_line + 1}-{conflict.end_line + 1}) stays untouched."
                     )
                     continue
+
+                # If hybrid (enclosing column properties before sibling columns), prepare enclosing merge too
+                hybrid_enc_entries: List[ColumnEntry] = []
+                hybrid_val_conflicts: List[PropertyValueConflict] = []
+                hybrid_replace_end = conflict.end_line + 1
+                hybrid_hdr_id = enclosing_col_hdr_idx.get(c_idx_0, -1)
+                hybrid_above_entries: List[ColumnEntry] = []
+
+                if enclosing_is_column:
+                    t_start, t_end, trailing_entries = enclosing_trailing_info.get(
+                        c_idx_0, (conflict.end_line + 1, conflict.end_line + 1, [])
+                    )
+                    hybrid_replace_end = t_end
+                    base_above = enclosing_outside_entries.get(c_idx_0, [])
+                    prior_merged = enclosing_seen_entries.get(hybrid_hdr_id, []) if hybrid_hdr_id >= 0 else []
+                    hybrid_above_entries = base_above + prior_merged
+                    head_enc_entries, _ = parse_column_entries(lines, head_enc_idx)
+                    inc_enc_entries, _ = parse_column_entries(lines, inc_enc_idx)
+                    hybrid_enc_entries, hybrid_val_conflicts, enc_id_err = merge_column_entry_lists(
+                        head_enc_entries + trailing_entries, inc_enc_entries, hybrid_above_entries
+                    )
+                    if enc_id_err:
+                        stats.col_conflicts_found += 1
+                        stats.col_conflicts_skipped += 1
+                        print(
+                            f"  {CLR_RED}[SKIPPED]{CLR_RESET} Conflict {c_idx}/{len(conflicts)} "
+                            f"(lines {conflict.start_line + 1}-{conflict.end_line + 1}): "
+                            f"LineageTag/LogicalId on '{col_disp}' still differs — run Option 1 first."
+                        )
+                        continue
 
                 stats.col_conflicts_found += 1
 
@@ -1891,9 +2012,14 @@ def process_merge_columns(
                     continue
 
                 col_names_str = ", ".join(merged_by_name[n].col_name for n in ordered_names)
+                display_hdr = (
+                    f"inside column '{col_disp}' + sibling column(s) [{col_names_str}]"
+                    if enclosing_is_column
+                    else f"[{col_names_str}]"
+                )
                 print(
                     f"\n  {CLR_BOLD}Column Conflict {c_idx}/{len(conflicts)}{CLR_RESET}: "
-                    f"[{col_names_str}] (lines {conflict.start_line + 1}-{conflict.end_line + 1})"
+                    f"{display_hdr} (lines {conflict.start_line + 1}-{conflict.end_line + 1})"
                 )
                 for cname, _, _ in existing_merges:
                     print(
@@ -1915,29 +2041,47 @@ def process_merge_columns(
                     vc_by_name.setdefault(cname, []).extend(vc_list)
 
                 skipped_block = False
-                for cname, vc_list in vc_by_name.items():
-                    target_col = next(
-                        (mc for n2, _, mc in existing_merges if n2 == cname),
-                        next(
-                            (mc for n2, _, _, mc in earlier_conflict_merges if n2 == cname),
-                            merged_by_name[cname],
-                        ),
+                if enclosing_is_column and hybrid_val_conflicts:
+                    res_enc = resolve_value_conflicts_interactive(
+                        f"column '{col_disp}'", None, hybrid_enc_entries, hybrid_val_conflicts, preset_accept
                     )
-                    res = resolve_value_conflicts_interactive(
-                        f"column '{target_col.col_name}'", target_col, target_col.entries, vc_list, preset_accept
-                    )
-                    if res is None:
+                    if res_enc is None:
                         skipped_block = True
-                        break
-                    updated_col, _ = res
-                    if updated_col is not None:
-                        merged_by_name[cname] = updated_col
-                        for idx_em, (n2, ext_c, _) in enumerate(existing_merges):
-                            if n2 == cname:
-                                existing_merges[idx_em] = (n2, ext_c, updated_col)
-                        for idx_ec, (n2, pr, pp, _) in enumerate(earlier_conflict_merges):
-                            if n2 == cname:
-                                earlier_conflict_merges[idx_ec] = (n2, pr, pp, updated_col)
+                    else:
+                        _, hybrid_enc_entries = res_enc
+                        outside_by_key = {e.key: e for e in hybrid_above_entries}
+                        for vc in hybrid_val_conflicts:
+                            if vc.key in outside_by_key:
+                                oe = outside_by_key[vc.key]
+                                chosen_e = next((e for e in hybrid_enc_entries if e.key == vc.key), None)
+                                if chosen_e is not None and oe.line_indices:
+                                    replacements[(oe.line_indices[0], oe.line_indices[-1] + 1)] = list(chosen_e.lines)
+                                    hybrid_enc_entries = [e for e in hybrid_enc_entries if e.key != vc.key]
+
+                if not skipped_block:
+                    for cname, vc_list in vc_by_name.items():
+                        target_col = next(
+                            (mc for n2, _, mc in existing_merges if n2 == cname),
+                            next(
+                                (mc for n2, _, _, mc in earlier_conflict_merges if n2 == cname),
+                                merged_by_name[cname],
+                            ),
+                        )
+                        res = resolve_value_conflicts_interactive(
+                            f"column '{target_col.col_name}'", target_col, target_col.entries, vc_list, preset_accept
+                        )
+                        if res is None:
+                            skipped_block = True
+                            break
+                        updated_col, _ = res
+                        if updated_col is not None:
+                            merged_by_name[cname] = updated_col
+                            for idx_em, (n2, ext_c, _) in enumerate(existing_merges):
+                                if n2 == cname:
+                                    existing_merges[idx_em] = (n2, ext_c, updated_col)
+                            for idx_ec, (n2, pr, pp, _) in enumerate(earlier_conflict_merges):
+                                if n2 == cname:
+                                    earlier_conflict_merges[idx_ec] = (n2, pr, pp, updated_col)
 
                 if skipped_block:
                     stats.col_conflicts_skipped += 1
@@ -1988,9 +2132,18 @@ def process_merge_columns(
                         re_rendered.extend(render_column_block(blk, eol))
                     replacements[prev_range] = re_rendered
 
-                cur_range = (conflict.start_line, conflict.end_line + 1)
+                cur_range = (conflict.start_line, hybrid_replace_end if enclosing_is_column else (conflict.end_line + 1))
                 emitted_list: List[ParsedColumnBlock] = []
                 emitted_lines: List[str] = []
+
+                if enclosing_is_column:
+                    enc_rendered = render_column_entries_lines(
+                        hybrid_enc_entries, eol, add_leading_blank_before_meta=bool(hybrid_above_entries)
+                    )
+                    emitted_lines.extend(enc_rendered)
+                    if hybrid_hdr_id >= 0:
+                        enclosing_seen_entries.setdefault(hybrid_hdr_id, []).extend(hybrid_enc_entries)
+
                 for cname in ordered_names:
                     if cname in merged_into_prior:
                         continue
@@ -2005,7 +2158,7 @@ def process_merge_columns(
                 replacements[cur_range] = emitted_lines
                 stats.col_conflicts_merged += 1
                 file_modified = True
-                print(f"  {CLR_GREEN}[MERGED]{CLR_RESET} Resolved TMDL column conflict for [{col_names_str}].")
+                print(f"  {CLR_GREEN}[MERGED]{CLR_RESET} Resolved TMDL column conflict for {display_hdr}.")
 
         if file_modified and not dry_run:
             final_lines = apply_range_replacements(lines, replacements, eol)
