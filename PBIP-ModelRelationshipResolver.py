@@ -37,6 +37,7 @@ import json
 import os
 import re
 import sys
+import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Dict, List, Optional, Set, Tuple
@@ -82,6 +83,9 @@ TMDL_OBJ_PATTERN = re.compile(
 FROM_COL_PATTERN = re.compile(r"^(?P<prefix>\s*fromColumn\s*:\s*)(?P<val>.+?)\s*$", re.IGNORECASE)
 TO_COL_PATTERN = re.compile(r"^(?P<prefix>\s*toColumn\s*:\s*)(?P<val>.+?)\s*$", re.IGNORECASE)
 IS_ACTIVE_PATTERN = re.compile(r"^\s*isActive\s*:\s*(?P<val>true|false)\s*$", re.IGNORECASE)
+FROM_CARD_PATTERN = re.compile(r"^\s*fromCardinality\s*:\s*(?P<val>one|many)\s*$", re.IGNORECASE)
+TO_CARD_PATTERN = re.compile(r"^\s*toCardinality\s*:\s*(?P<val>one|many)\s*$", re.IGNORECASE)
+CROSS_FILTER_PATTERN = re.compile(r"^\s*crossFilteringBehavior\s*:\s*(?P<val>oneDirection|bothDirections)\s*$", re.IGNORECASE)
 DATATYPE_PATTERN = re.compile(r"^\s*dataType\s*:\s*(?P<val>\S+)\s*$", re.IGNORECASE)
 
 
@@ -113,6 +117,9 @@ class RelationshipBlock:
     to_table: Optional[str] = None
     to_col: Optional[str] = None
     is_active: bool = True
+    from_cardinality: str = "many"
+    to_cardinality: str = "one"
+    cross_filtering: Optional[str] = None
     origin: str = "existing"  # "existing" | "HEAD" | "INCOMING"
 
     @property
@@ -1111,11 +1118,163 @@ def parse_relationships_slice(slice_lines: List[str], origin: str) -> List[Relat
             ma = IS_ACTIVE_PATTERN.match(bl)
             if ma:
                 rb.is_active = ma.group("val").strip().lower() == "true"
+            mfc = FROM_CARD_PATTERN.match(bl)
+            if mfc:
+                rb.from_cardinality = mfc.group("val").strip().lower()
+            mtc = TO_CARD_PATTERN.match(bl)
+            if mtc:
+                rb.to_cardinality = mtc.group("val").strip().lower()
+            mcf = CROSS_FILTER_PATTERN.match(bl)
+            if mcf:
+                rb.cross_filtering = mcf.group("val").strip().lower()
 
         blocks.append(rb)
         i = j
 
     return blocks
+
+
+def extract_all_relationship_blocks_from_file(
+    lines: List[str],
+) -> Tuple[List[RelationshipBlock], bool]:
+    """
+    Extracts all RelationshipBlock items from relationships.tmdl, handling BOTH:
+    1. Outer Git conflicts wrapping whole `relationship <id>` blocks, AND
+    2. Inner Git conflicts inside a `relationship <id>` block (e.g. `fromColumn` / `toColumn`
+       or `isActive` inside `<<<<<<< ... ======= ... >>>>>>>` under `relationship <id>`),
+       expanding them into HEAD and INCOMING candidate RelationshipBlocks.
+    Returns (all_relationships, has_any_conflicts).
+    """
+    all_rels: List[RelationshipBlock] = []
+    has_conflicts = False
+    i = 0
+    n = len(lines)
+
+    while i < n:
+        stripped = lines[i].strip()
+
+        # Case 1: Top-level Git conflict block (outside any relationship block)
+        if stripped.startswith("<<<<<<<"):
+            base_idx: Optional[int] = None
+            sep_idx: Optional[int] = None
+            end_idx: Optional[int] = None
+            j = i + 1
+            while j < n:
+                js = lines[j].strip()
+                if js.startswith("|||||||") and sep_idx is None:
+                    base_idx = j
+                elif js.startswith("=======") and sep_idx is None:
+                    sep_idx = j
+                elif js.startswith(">>>>>>>") and sep_idx is not None:
+                    end_idx = j
+                    break
+                elif js.startswith("<<<<<<<"):
+                    break
+                j += 1
+
+            if sep_idx is not None and end_idx is not None:
+                has_conflicts = True
+                head_end = base_idx if base_idx is not None else sep_idx
+                all_rels.extend(parse_relationships_slice(lines[i + 1 : head_end], "HEAD"))
+                all_rels.extend(parse_relationships_slice(lines[sep_idx + 1 : end_idx], "INCOMING"))
+                i = end_idx + 1
+                continue
+
+        # Case 2: Relationship block (which may itself enclose inner conflict markers!)
+        m_rel = REL_HEADER_PATTERN.match(lines[i].rstrip("\r\n"))
+        if m_rel:
+            rel_ind = get_indent_level(m_rel.group("indent"))
+            raw_blk: List[str] = [lines[i]]
+            j = i + 1
+            in_inner_conflict = False
+            while j < n:
+                cl = lines[j]
+                cs = cl.strip()
+
+                if cs.startswith("<<<<<<<"):
+                    # Peek ahead to check if this conflict contains a sibling `relationship ` header;
+                    # if so, it is an outer conflict starting after this relationship, not an inner one.
+                    k_peek = j + 1
+                    is_outer_rel_conflict = False
+                    while k_peek < n:
+                        ks_peek = lines[k_peek].strip()
+                        if ks_peek.startswith(">>>>>>>"):
+                            break
+                        if REL_HEADER_PATTERN.match(lines[k_peek].rstrip("\r\n")):
+                            is_outer_rel_conflict = True
+                            break
+                        k_peek += 1
+                    if is_outer_rel_conflict:
+                        break
+                    in_inner_conflict = True
+                    raw_blk.append(cl)
+                    j += 1
+                    continue
+                if cs.startswith(("=======", "|||||||")) and in_inner_conflict:
+                    raw_blk.append(cl)
+                    j += 1
+                    continue
+                if cs.startswith(">>>>>>>") and in_inner_conflict:
+                    in_inner_conflict = False
+                    raw_blk.append(cl)
+                    j += 1
+                    continue
+                if in_inner_conflict:
+                    # If a new `relationship ` header starts inside this conflict, wait: if the inner conflict
+                    # was actually inside this relationship, it won't have `relationship ` at <= rel_ind,
+                    # unless the conflict starts inside this block and closes after another relationship.
+                    raw_blk.append(cl)
+                    j += 1
+                    continue
+
+                if not cs:
+                    k = j + 1
+                    next_ind = None
+                    next_starts_conflict = False
+                    while k < n:
+                        ks = lines[k].strip()
+                        if ks.startswith("<<<<<<<"):
+                            next_starts_conflict = True
+                            break
+                        if ks:
+                            next_ind = get_indent_level(lines[k][: len(lines[k]) - len(lines[k].lstrip())])
+                            break
+                        k += 1
+                    if next_starts_conflict or (next_ind is not None and next_ind <= rel_ind):
+                        break
+                    raw_blk.append(cl)
+                    j += 1
+                    continue
+
+                cind = get_indent_level(cl[: len(cl) - len(cl.lstrip())])
+                if cind <= rel_ind:
+                    break
+                raw_blk.append(cl)
+                j += 1
+
+            inner_segs = parse_file_segments(raw_blk)
+            if any(seg.kind == "conflict" for seg in inner_segs):
+                has_conflicts = True
+                head_variant: List[str] = []
+                inc_variant: List[str] = []
+                for seg in inner_segs:
+                    if seg.kind == "normal":
+                        head_variant.extend(seg.normal_lines)
+                        inc_variant.extend(seg.normal_lines)
+                    else:
+                        head_variant.extend(seg.head_lines)
+                        inc_variant.extend(seg.inc_lines)
+                all_rels.extend(parse_relationships_slice(head_variant, "HEAD"))
+                all_rels.extend(parse_relationships_slice(inc_variant, "INCOMING"))
+            else:
+                all_rels.extend(parse_relationships_slice(raw_blk, "existing"))
+
+            i = j
+            continue
+
+        i += 1
+
+    return all_rels, has_conflicts
 
 
 def are_data_types_compatible(dt1: Optional[str], dt2: Optional[str]) -> Tuple[bool, str]:
@@ -1132,104 +1291,347 @@ def are_data_types_compatible(dt1: Optional[str], dt2: Optional[str]) -> Tuple[b
     return False, f"Incompatible column dataTypes: {dt1} vs {dt2}"
 
 
-def find_active_relationship_cycles(
-    active_edges: List[Tuple[str, str, str]],
-) -> List[List[str]]:
+def build_directed_filter_graph(
+    rels: List[RelationshipBlock],
+) -> Dict[str, List[Tuple[str, RelationshipBlock]]]:
     """
-    Finds undirected cycles among active relationships between distinct tables.
-    active_edges: list of (norm_table_a, norm_table_b, rel_id) where norm_table_a != norm_table_b.
+    Builds Power BI's directed filter-propagation graph from active relationships:
+    - N:1 (default): toTable -> fromTable; if bothDirections, also fromTable -> toTable.
+    - 1:N: fromTable -> toTable; if bothDirections, also toTable -> fromTable.
+    - 1:1: both directions unless crossFilteringBehavior == oneDirection (toTable -> fromTable).
+    - M:N: both directions if bothDirections, else toTable -> fromTable.
     """
-    adj: Dict[str, List[Tuple[str, str]]] = {}
-    unique_pairs: Set[Tuple[str, str]] = set()
-    for a, b, rid in active_edges:
-        pair = (min(a, b), max(a, b))
-        if pair in unique_pairs:
+    adj: Dict[str, List[Tuple[str, RelationshipBlock]]] = {}
+    for rb in rels:
+        if not rb.is_active or not rb.from_table or not rb.to_table:
             continue
-        unique_pairs.add(pair)
-        adj.setdefault(a, []).append((b, rid))
-        adj.setdefault(b, []).append((a, rid))
+        ft = rb.from_table.lower()
+        tt = rb.to_table.lower()
+        if ft == tt:
+            continue
+        fc = rb.from_cardinality
+        tc = rb.to_cardinality
+        cb = rb.cross_filtering or ("bothdirections" if (fc == "one" and tc == "one") else "onedirection")
 
-    visited: Set[str] = set()
-    cycles: List[List[str]] = []
+        if fc == "many" and tc == "one":
+            adj.setdefault(tt, []).append((ft, rb))
+            if cb == "bothdirections":
+                adj.setdefault(ft, []).append((tt, rb))
+        elif fc == "one" and tc == "many":
+            adj.setdefault(ft, []).append((tt, rb))
+            if cb == "bothdirections":
+                adj.setdefault(tt, []).append((ft, rb))
+        elif fc == "one" and tc == "one":
+            adj.setdefault(tt, []).append((ft, rb))
+            if cb != "onedirection":
+                adj.setdefault(ft, []).append((tt, rb))
+        else:
+            adj.setdefault(tt, []).append((ft, rb))
+            if cb == "bothdirections":
+                adj.setdefault(ft, []).append((tt, rb))
+    return adj
 
-    def dfs(node: str, parent: Optional[str], path: List[str], on_stack: Set[str]) -> None:
-        visited.add(node)
-        on_stack.add(node)
-        for nbr, _ in adj.get(node, []):
-            if nbr == parent:
-                continue
-            if nbr in on_stack:
-                idx = path.index(nbr)
-                cycles.append(path[idx:] + [nbr])
-            elif nbr not in visited:
-                dfs(nbr, node, path + [nbr], on_stack)
-        on_stack.remove(node)
+
+def find_active_filter_ambiguities(
+    rels: List[RelationshipBlock],
+) -> List[Tuple[str, List[RelationshipBlock]]]:
+    """
+    Finds true Power BI active filter ambiguities/cycles in the directed filter graph:
+    - Directed cycles (A -> ... -> A using >= 2 distinct relationships), OR
+    - Multiple distinct directed filter paths from some source table S to the same target table T.
+    Returns list of (human_description, involved_relationships).
+    """
+    adj = build_directed_filter_graph(rels)
+    ambiguities: List[Tuple[str, List[RelationshipBlock]]] = []
+    seen_rel_sets: Set[Tuple[str, ...]] = set()
+
+    from collections import deque
 
     for start in sorted(adj.keys()):
-        if start not in visited:
-            dfs(start, None, [start], set())
+        # BFS tracking simple paths: (current_node, path_nodes, path_rels)
+        # Keep at most first path seen to each node; if a second distinct path reaches the same node -> ambiguity!
+        first_path_to: Dict[str, Tuple[List[str], List[RelationshipBlock]]] = {}
+        queue = deque([(start, [start], [])])
+        visited_states = 0
 
-    return cycles
+        while queue and visited_states < 5000:
+            visited_states += 1
+            curr, p_nodes, p_rels = queue.popleft()
+            used_ids = {r.norm_id for r in p_rels}
+
+            for nxt, rb in adj.get(curr, []):
+                if rb.norm_id in used_ids:
+                    continue
+                new_nodes = p_nodes + [nxt]
+                new_rels = p_rels + [rb]
+
+                if nxt == start and len(new_rels) >= 2:
+                    key = tuple(sorted(r.norm_id for r in new_rels))
+                    if key not in seen_rel_sets:
+                        seen_rel_sets.add(key)
+                        desc = f"Directed active filter cycle: {' -> '.join(new_nodes)}"
+                        ambiguities.append((desc, new_rels))
+                    continue
+
+                if nxt in p_nodes:
+                    continue
+
+                if nxt in first_path_to:
+                    prev_nodes, prev_rels = first_path_to[nxt]
+                    # Skip 1-hop vs 1-hop direct parallel edges (already handled by Pass 2 Multiple ACTIVE check)
+                    if len(prev_rels) == 1 and len(new_rels) == 1:
+                        continue
+                    combined_rels = []
+                    seen_r = set()
+                    for r in prev_rels + new_rels:
+                        if r.norm_id not in seen_r:
+                            seen_r.add(r.norm_id)
+                            combined_rels.append(r)
+                    key = tuple(sorted(r.norm_id for r in combined_rels))
+                    if key not in seen_rel_sets:
+                        seen_rel_sets.add(key)
+                        desc = (
+                            f"Ambiguous active filter paths from '{start}' to '{nxt}': "
+                            f"({' -> '.join(prev_nodes)}) vs ({' -> '.join(new_nodes)})"
+                        )
+                        ambiguities.append((desc, combined_rels))
+                    continue
+
+                first_path_to[nxt] = (new_nodes, new_rels)
+                queue.append((nxt, new_nodes, new_rels))
+
+    return ambiguities
+
+
+def set_relationship_inactive(rb: RelationshipBlock, eol: str) -> None:
+    """Sets `isActive: false` on a RelationshipBlock (updating existing `isActive:` or inserting it)."""
+    if not rb.is_active:
+        return
+    new_lines: List[str] = []
+    replaced = False
+    prop_indent = "\t"
+    for idx, l in enumerate(rb.lines):
+        if idx > 0 and l.strip():
+            prop_indent = l[: len(l) - len(l.lstrip())]
+            break
+    for l in rb.lines:
+        m = IS_ACTIVE_PATTERN.match(l.rstrip("\r\n"))
+        if m:
+            indent = l[: len(l) - len(l.lstrip())]
+            new_lines.append(f"{indent}isActive: false{eol}")
+            replaced = True
+        else:
+            new_lines.append(l)
+    if not replaced:
+        if new_lines and not new_lines[-1].endswith(("\n", "\r")):
+            new_lines[-1] = new_lines[-1] + eol
+        new_lines.append(f"{prop_indent}isActive: false{eol}")
+    rb.lines = new_lines
+    rb.is_active = False
+
+
+def update_table_column_datatype(
+    table_schema: TableSchemaInfo, col_norm: str, new_datatype: str
+) -> bool:
+    """Updates `dataType:` for a column inside its individual table .tmdl file."""
+    col_info = table_schema.columns.get(col_norm)
+    if col_info is None:
+        return False
+    try:
+        has_bom, tlines = read_utf8_lines(table_schema.file_path)
+    except Exception:
+        return False
+
+    teol = detect_eol(tlines)
+    in_fence = False
+    in_target_col = False
+    col_indent = -1
+    prop_indent_str = "\t\t"
+    col_hdr_idx = -1
+    updated = False
+    new_lines: List[str] = []
+
+    for idx, line in enumerate(tlines):
+        stripped = line.strip()
+        if stripped.startswith("```"):
+            in_fence = not in_fence
+            new_lines.append(line)
+            continue
+        if not in_fence and stripped and not stripped.startswith("///"):
+            ws = line[: len(line) - len(line.lstrip())]
+            ind = get_indent_level(ws)
+            if in_target_col and ind <= col_indent:
+                if not updated and col_hdr_idx >= 0:
+                    new_lines.insert(col_hdr_idx + 1, f"{prop_indent_str}dataType: {new_datatype}{teol}")
+                    updated = True
+                in_target_col = False
+
+            m_obj = TMDL_OBJ_PATTERN.match(line)
+            if m_obj and m_obj.group("type").lower() == "column":
+                cname = extract_tmdl_header_name(m_obj.group("header") or "")
+                if cname.lower() == col_norm:
+                    in_target_col = True
+                    col_indent = ind
+                    prop_indent_str = ws + "\t"
+                    col_hdr_idx = len(new_lines)
+            elif in_target_col and ind > col_indent:
+                m_dt = DATATYPE_PATTERN.match(line)
+                if m_dt:
+                    new_lines.append(f"{ws}dataType: {new_datatype}{teol}")
+                    updated = True
+                    continue
+        new_lines.append(line)
+
+    if in_target_col and not updated and col_hdr_idx >= 0:
+        new_lines.insert(col_hdr_idx + 1, f"{prop_indent_str}dataType: {new_datatype}{teol}")
+        updated = True
+
+    if updated:
+        write_utf8_lines(table_schema.file_path, new_lines, has_bom)
+        col_info.data_type = new_datatype
+    return updated
+
+
+def append_missing_ref_tables_to_model(
+    model_path: Optional[Path], missing_table_names: List[str]
+) -> List[str]:
+    """Appends missing `ref table <Name>` lines to model.tmdl."""
+    if not model_path or not model_path.is_file() or not missing_table_names:
+        return []
+    try:
+        has_bom, mlines = read_utf8_lines(model_path)
+    except Exception:
+        return []
+    meol = detect_eol(mlines)
+    existing_refs = collect_model_ref_tables(model_path) or set()
+    added: List[str] = []
+    if mlines and not mlines[-1].endswith(("\n", "\r")):
+        mlines[-1] = mlines[-1] + meol
+    for tname in missing_table_names:
+        if tname.lower() not in existing_refs:
+            mlines.append(f"ref table {quote_tmdl_identifier(tname)}{meol}")
+            existing_refs.add(tname.lower())
+            added.append(tname)
+    if added:
+        write_utf8_lines(model_path, mlines, has_bom)
+    return added
 
 
 def deep_validate_relationships(
     relationships: List[RelationshipBlock],
     table_schemas: Dict[str, TableSchemaInfo],
+    model_path: Optional[Path],
     model_ref_tables: Optional[Set[str]],
     eol: str,
     dry_run: bool,
     auto_fix_casing: bool,
+    auto_fix_all: bool = False,
+    delete_broken: bool = False,
 ) -> Tuple[List[RelationshipBlock], List[ValidationIssue], bool]:
     """
-    Complete A-to-Z deep validation of relationships.tmdl against all individual table .tmdl files
-    and model.tmdl. Can also auto-fix exact table/column casing mismatches in fromColumn/toColumn.
+    Complete A-to-Z deep validation AND interactive/auto fixing of relationships.tmdl
+    against all individual table .tmdl files and model.tmdl:
+    - Fixes duplicate relationship IDs (assigns new UUID).
+    - Fixes exact table/column casing & quoting mismatches against tables/*.tmdl.
+    - Offers to delete broken relationships (missing table/column, invalid syntax, self-ref).
+    - Fixes incompatible column dataTypes (update fromColumn/toColumn dataType or delete relationship).
+    - Fixes multiple ACTIVE relationships between the same pair of tables (sets secondary ones `isActive: false`).
+    - Fixes ACTIVE relationship cycles/ambiguity (sets chosen cycle edge `isActive: false`).
+    - Adds missing `ref table` entries to `model.tmdl`.
     Returns (possibly_updated_relationships, issues, any_modified).
     """
     issues: List[ValidationIssue] = []
     any_modified = False
-    updated_rels = list(relationships)
+    working_rels = list(relationships)
+    auto_delete_broken = delete_broken
+    auto_add_model_refs = auto_fix_all
+    fix_casing_yes = auto_fix_casing or auto_fix_all
 
-    # Track duplicate IDs, duplicate pairs, active table pairs, and active graph edges
-    seen_ids: Dict[str, int] = {}
+    # Pass 1: Per-relationship checks & fixes (IDs, missing/self-ref, table/col existence, casing, dataType)
+    seen_ids: Set[str] = set()
     seen_pairs: Dict[Tuple[Tuple[str, str], Tuple[str, str]], RelationshipBlock] = {}
-    active_table_pairs: Dict[Tuple[str, str], List[RelationshipBlock]] = {}
-    active_graph_edges: List[Tuple[str, str, str]] = []
+    kept_rels: List[RelationshipBlock] = []
+    missing_model_tables: Dict[str, str] = {}  # norm_name -> canonical TableName
 
-    for rb in updated_rels:
-        # 1. Duplicate relationship ID check
+    def ask_delete_broken(rb_obj: RelationshipBlock, reason: str) -> bool:
+        nonlocal auto_delete_broken
+        if dry_run:
+            return False
+        if auto_delete_broken:
+            return True
+        print(f"  {CLR_RED}[BROKEN RELATIONSHIP]{CLR_RESET} '{rb_obj.rel_id}' ({rb_obj.display_endpoints}): {reason}")
+        while True:
+            ans = input("  Fix by deleting this broken relationship? (d = Delete, da = Delete ALL broken, s = Skip): ").strip().lower()
+            if ans in ("d", "del", "delete", "y", "yes"):
+                return True
+            if ans in ("da", "all"):
+                auto_delete_broken = True
+                return True
+            if ans in ("s", "skip", "n", "no"):
+                return False
+            print("  Invalid choice. Enter d, da, or s.")
+
+    for rb in working_rels:
+        # 1. Duplicate relationship ID check -> assign new UUID
         if rb.norm_id in seen_ids:
-            issues.append(
-                ValidationIssue(
-                    severity="ERROR",
-                    rel_id=rb.rel_id,
-                    endpoints=rb.display_endpoints,
-                    message=f"Duplicate relationship ID '{rb.rel_id}' found.",
+            if not dry_run:
+                old_id = rb.rel_id
+                new_id = str(uuid.uuid4())
+                while new_id.lower() in seen_ids:
+                    new_id = str(uuid.uuid4())
+                if rb.lines:
+                    indent = rb.lines[0][: len(rb.lines[0]) - len(rb.lines[0].lstrip())]
+                    rb.lines[0] = f"{indent}relationship {new_id}{eol}"
+                rb.rel_id = new_id
+                rb.norm_id = new_id.lower()
+                any_modified = True
+                issues.append(
+                    ValidationIssue(
+                        severity="FIXED",
+                        rel_id=new_id,
+                        endpoints=rb.display_endpoints,
+                        message=f"Replaced duplicate relationship ID '{old_id}' with new UUID '{new_id}'.",
+                    )
                 )
-            )
-        seen_ids[rb.norm_id] = seen_ids.get(rb.norm_id, 0) + 1
+            else:
+                issues.append(
+                    ValidationIssue(
+                        severity="ERROR",
+                        rel_id=rb.rel_id,
+                        endpoints=rb.display_endpoints,
+                        message=f"Duplicate relationship ID '{rb.rel_id}' found.",
+                    )
+                )
+        seen_ids.add(rb.norm_id)
 
-        # 2. Missing fromColumn / toColumn
+        # 2. Missing fromColumn / toColumn syntax
+        missing_reasons: List[str] = []
         if not rb.from_table or not rb.from_col:
-            issues.append(
-                ValidationIssue(
-                    severity="ERROR",
-                    rel_id=rb.rel_id,
-                    endpoints=rb.display_endpoints,
-                    message=f"Missing or invalid `fromColumn` ({rb.from_raw!r}).",
-                )
-            )
+            missing_reasons.append(f"Missing or invalid `fromColumn` ({rb.from_raw!r}).")
         if not rb.to_table or not rb.to_col:
-            issues.append(
-                ValidationIssue(
-                    severity="ERROR",
-                    rel_id=rb.rel_id,
-                    endpoints=rb.display_endpoints,
-                    message=f"Missing or invalid `toColumn` ({rb.to_raw!r}).",
+            missing_reasons.append(f"Missing or invalid `toColumn` ({rb.to_raw!r}).")
+
+        if missing_reasons:
+            reason_txt = " ".join(missing_reasons)
+            if ask_delete_broken(rb, reason_txt):
+                any_modified = True
+                issues.append(
+                    ValidationIssue(
+                        severity="FIXED",
+                        rel_id=rb.rel_id,
+                        endpoints=rb.display_endpoints,
+                        message=f"Deleted broken relationship ({reason_txt})",
+                    )
                 )
-            )
-        if not (rb.from_table and rb.from_col and rb.to_table and rb.to_col):
+                continue
+            for r_txt in missing_reasons:
+                issues.append(
+                    ValidationIssue(severity="ERROR", rel_id=rb.rel_id, endpoints=rb.display_endpoints, message=r_txt)
+                )
+            kept_rels.append(rb)
             continue
 
+        assert rb.from_table and rb.from_col and rb.to_table and rb.to_col
         ft_norm = rb.from_table.lower()
         fc_norm = rb.from_col.lower()
         tt_norm = rb.to_table.lower()
@@ -1237,69 +1639,79 @@ def deep_validate_relationships(
 
         # 3. Self-referencing column check
         if ft_norm == tt_norm and fc_norm == tc_norm:
-            issues.append(
-                ValidationIssue(
-                    severity="ERROR",
-                    rel_id=rb.rel_id,
-                    endpoints=rb.display_endpoints,
-                    message="Self-referencing relationship: `fromColumn` and `toColumn` point to the exact same column.",
+            reason = "Self-referencing relationship: `fromColumn` and `toColumn` point to the exact same column."
+            if ask_delete_broken(rb, reason):
+                any_modified = True
+                issues.append(
+                    ValidationIssue(
+                        severity="FIXED",
+                        rel_id=rb.rel_id,
+                        endpoints=rb.display_endpoints,
+                        message="Deleted self-referencing relationship.",
+                    )
                 )
+                continue
+            issues.append(
+                ValidationIssue(severity="ERROR", rel_id=rb.rel_id, endpoints=rb.display_endpoints, message=reason)
             )
+            kept_rels.append(rb)
+            continue
 
         # 4. Duplicate / reverse endpoint pair check
         cpair = rb.canonical_pair_key
-        if cpair is not None:
-            if cpair in seen_pairs:
-                prev = seen_pairs[cpair]
+        if cpair is not None and cpair in seen_pairs:
+            prev = seen_pairs[cpair]
+            msg = f"Duplicate/reverse endpoint pair matching relationship '{prev.rel_id}' ({prev.display_endpoints})."
+            if not dry_run and (auto_fix_all or ask_delete_broken(rb, msg)):
+                any_modified = True
                 issues.append(
                     ValidationIssue(
-                        severity="ERROR",
+                        severity="FIXED",
                         rel_id=rb.rel_id,
                         endpoints=rb.display_endpoints,
-                        message=f"Duplicate/reverse endpoint pair matching relationship '{prev.rel_id}' ({prev.display_endpoints}).",
+                        message=f"Removed duplicate/reverse relationship matching '{prev.rel_id}'.",
                     )
                 )
-            else:
-                seen_pairs[cpair] = rb
+                continue
+            issues.append(
+                ValidationIssue(severity="ERROR", rel_id=rb.rel_id, endpoints=rb.display_endpoints, message=msg)
+            )
+        elif cpair is not None:
+            seen_pairs[cpair] = rb
 
         # 5. Table & column existence + exact casing check against individual tables/*.tmdl
         from_col_info: Optional[TableColumnInfo] = None
         to_col_info: Optional[TableColumnInfo] = None
+        from_schema: Optional[TableSchemaInfo] = None
+        to_schema: Optional[TableSchemaInfo] = None
+        broken_target_msgs: List[str] = []
 
         if table_schemas:
             from_schema = table_schemas.get(ft_norm)
             if from_schema is None:
-                issues.append(
-                    ValidationIssue(
-                        severity="ERROR",
-                        rel_id=rb.rel_id,
-                        endpoints=rb.display_endpoints,
-                        message=f"fromTable '{rb.from_table}' does not exist in any table .tmdl file.",
-                    )
-                )
+                broken_target_msgs.append(f"fromTable '{rb.from_table}' does not exist in any table .tmdl file.")
             else:
                 from_col_info = from_schema.columns.get(fc_norm)
                 if from_col_info is None:
-                    issues.append(
-                        ValidationIssue(
-                            severity="ERROR",
-                            rel_id=rb.rel_id,
-                            endpoints=rb.display_endpoints,
-                            message=f"fromColumn '{rb.from_col}' does not exist in table '{from_schema.table_name}' ({from_schema.file_path.name}).",
-                        )
+                    broken_target_msgs.append(
+                        f"fromColumn '{rb.from_col}' does not exist in table '{from_schema.table_name}' ({from_schema.file_path.name})."
                     )
                 elif rb.from_table != from_schema.table_name or rb.from_col != from_col_info.name:
                     expected_ref = f"{quote_tmdl_identifier(from_schema.table_name)}.{quote_tmdl_identifier(from_col_info.name)}"
                     do_fix = False
                     if not dry_run:
-                        if auto_fix_casing:
+                        if fix_casing_yes:
                             do_fix = True
                         else:
                             ans = input(
                                 f"  {CLR_YELLOW}[CASING MISMATCH]{CLR_RESET} rel '{rb.rel_id}' fromColumn '{rb.from_raw}' "
-                                f"-> disk .tmdl is '{expected_ref}'. Fix casing? (y/n): "
+                                f"-> disk .tmdl is '{expected_ref}'. Fix casing? (y = Yes, ya = Yes all, n = Skip): "
                             ).strip().lower()
-                            do_fix = ans in ("y", "yes")
+                            if ans in ("ya", "all"):
+                                fix_casing_yes = True
+                                do_fix = True
+                            else:
+                                do_fix = ans in ("y", "yes")
                     if do_fix:
                         new_lines: List[str] = []
                         for bl in rb.lines:
@@ -1333,37 +1745,29 @@ def deep_validate_relationships(
 
             to_schema = table_schemas.get(tt_norm)
             if to_schema is None:
-                issues.append(
-                    ValidationIssue(
-                        severity="ERROR",
-                        rel_id=rb.rel_id,
-                        endpoints=rb.display_endpoints,
-                        message=f"toTable '{rb.to_table}' does not exist in any table .tmdl file.",
-                    )
-                )
+                broken_target_msgs.append(f"toTable '{rb.to_table}' does not exist in any table .tmdl file.")
             else:
                 to_col_info = to_schema.columns.get(tc_norm)
                 if to_col_info is None:
-                    issues.append(
-                        ValidationIssue(
-                            severity="ERROR",
-                            rel_id=rb.rel_id,
-                            endpoints=rb.display_endpoints,
-                            message=f"toColumn '{rb.to_col}' does not exist in table '{to_schema.table_name}' ({to_schema.file_path.name}).",
-                        )
+                    broken_target_msgs.append(
+                        f"toColumn '{rb.to_col}' does not exist in table '{to_schema.table_name}' ({to_schema.file_path.name})."
                     )
                 elif rb.to_table != to_schema.table_name or rb.to_col != to_col_info.name:
                     expected_ref = f"{quote_tmdl_identifier(to_schema.table_name)}.{quote_tmdl_identifier(to_col_info.name)}"
                     do_fix = False
                     if not dry_run:
-                        if auto_fix_casing:
+                        if fix_casing_yes:
                             do_fix = True
                         else:
                             ans = input(
                                 f"  {CLR_YELLOW}[CASING MISMATCH]{CLR_RESET} rel '{rb.rel_id}' toColumn '{rb.to_raw}' "
-                                f"-> disk .tmdl is '{expected_ref}'. Fix casing? (y/n): "
+                                f"-> disk .tmdl is '{expected_ref}'. Fix casing? (y = Yes, ya = Yes all, n = Skip): "
                             ).strip().lower()
-                            do_fix = ans in ("y", "yes")
+                            if ans in ("ya", "all"):
+                                fix_casing_yes = True
+                                do_fix = True
+                            else:
+                                do_fix = ans in ("y", "yes")
                     if do_fix:
                         new_lines = []
                         for bl in rb.lines:
@@ -1395,59 +1799,175 @@ def deep_validate_relationships(
                             )
                         )
 
-            # 6. DataType compatibility check
-            if from_col_info is not None and to_col_info is not None:
-                compat_ok, dt_msg = are_data_types_compatible(from_col_info.data_type, to_col_info.data_type)
-                if not compat_ok:
+            if broken_target_msgs:
+                combined_msg = " ".join(broken_target_msgs)
+                if ask_delete_broken(rb, combined_msg):
+                    any_modified = True
                     issues.append(
                         ValidationIssue(
-                            severity="ERROR",
+                            severity="FIXED",
                             rel_id=rb.rel_id,
                             endpoints=rb.display_endpoints,
-                            message=dt_msg,
+                            message=f"Deleted broken relationship ({combined_msg})",
                         )
                     )
+                    continue
+                for bm in broken_target_msgs:
+                    issues.append(
+                        ValidationIssue(severity="ERROR", rel_id=rb.rel_id, endpoints=rb.display_endpoints, message=bm)
+                    )
+                kept_rels.append(rb)
+                continue
+
+            # 6. DataType compatibility check & fix
+            if from_col_info is not None and to_col_info is not None and from_schema is not None and to_schema is not None:
+                compat_ok, dt_msg = are_data_types_compatible(from_col_info.data_type, to_col_info.data_type)
+                if not compat_ok:
+                    if not dry_run:
+                        print(f"\n  {CLR_RED}[DATATYPE MISMATCH]{CLR_RESET} rel '{rb.rel_id}' ({rb.display_endpoints}): {dt_msg}")
+                        print(f"    1 - Update {from_schema.table_name}.{from_col_info.name} dataType in {from_schema.file_path.name} -> {to_col_info.data_type}")
+                        print(f"    2 - Update {to_schema.table_name}.{to_col_info.name} dataType in {to_schema.file_path.name} -> {from_col_info.data_type}")
+                        print("    d - Delete this invalid relationship")
+                        print("    s - Skip (leave as error)")
+                        if auto_fix_all:
+                            dt_choice = "2" if to_col_info.data_type else "s"
+                            if from_col_info.data_type and to_col_info.data_type:
+                                dt_choice = "1"
+                        else:
+                            while True:
+                                dt_choice = input("  Enter choice (1, 2, d, or s): ").strip().lower()
+                                if dt_choice in ("1", "2", "d", "del", "delete", "s", "skip"):
+                                    break
+                                print("  Invalid choice. Enter 1, 2, d, or s.")
+
+                        if dt_choice == "1" and to_col_info.data_type:
+                            if update_table_column_datatype(from_schema, fc_norm, to_col_info.data_type):
+                                issues.append(
+                                    ValidationIssue(
+                                        severity="FIXED",
+                                        rel_id=rb.rel_id,
+                                        endpoints=rb.display_endpoints,
+                                        message=f"Updated {from_schema.table_name}.{from_col_info.name} dataType to '{to_col_info.data_type}' in {from_schema.file_path.name}.",
+                                    )
+                                )
+                            else:
+                                issues.append(
+                                    ValidationIssue(severity="ERROR", rel_id=rb.rel_id, endpoints=rb.display_endpoints, message=dt_msg)
+                                )
+                        elif dt_choice == "2" and from_col_info.data_type:
+                            if update_table_column_datatype(to_schema, tc_norm, from_col_info.data_type):
+                                issues.append(
+                                    ValidationIssue(
+                                        severity="FIXED",
+                                        rel_id=rb.rel_id,
+                                        endpoints=rb.display_endpoints,
+                                        message=f"Updated {to_schema.table_name}.{to_col_info.name} dataType to '{from_col_info.data_type}' in {to_schema.file_path.name}.",
+                                    )
+                                )
+                            else:
+                                issues.append(
+                                    ValidationIssue(severity="ERROR", rel_id=rb.rel_id, endpoints=rb.display_endpoints, message=dt_msg)
+                                )
+                        elif dt_choice in ("d", "del", "delete"):
+                            any_modified = True
+                            issues.append(
+                                ValidationIssue(
+                                    severity="FIXED",
+                                    rel_id=rb.rel_id,
+                                    endpoints=rb.display_endpoints,
+                                    message=f"Deleted relationship due to incompatible dataTypes ({dt_msg}).",
+                                )
+                            )
+                            continue
+                        else:
+                            issues.append(
+                                ValidationIssue(severity="ERROR", rel_id=rb.rel_id, endpoints=rb.display_endpoints, message=dt_msg)
+                            )
+                    else:
+                        issues.append(
+                            ValidationIssue(severity="ERROR", rel_id=rb.rel_id, endpoints=rb.display_endpoints, message=dt_msg)
+                        )
                 elif dt_msg:
+                    issues.append(
+                        ValidationIssue(severity="WARNING", rel_id=rb.rel_id, endpoints=rb.display_endpoints, message=dt_msg)
+                    )
+
+        # 7. Track missing `ref table` in model.tmdl
+        if model_ref_tables is not None:
+            if ft_norm not in model_ref_tables:
+                if from_schema is not None and not dry_run:
+                    missing_model_tables[ft_norm] = from_schema.table_name
+                else:
                     issues.append(
                         ValidationIssue(
                             severity="WARNING",
                             rel_id=rb.rel_id,
                             endpoints=rb.display_endpoints,
-                            message=dt_msg,
+                            message=f"fromTable '{rb.from_table}' is missing `ref table` in model.tmdl.",
+                        )
+                    )
+            if tt_norm not in model_ref_tables:
+                if to_schema is not None and not dry_run:
+                    missing_model_tables[tt_norm] = to_schema.table_name
+                else:
+                    issues.append(
+                        ValidationIssue(
+                            severity="WARNING",
+                            rel_id=rb.rel_id,
+                            endpoints=rb.display_endpoints,
+                            message=f"toTable '{rb.to_table}' is missing `ref table` in model.tmdl.",
                         )
                     )
 
-        # 7. Cross-check against model.tmdl `ref table`
-        if model_ref_tables is not None:
-            if ft_norm not in model_ref_tables:
+        kept_rels.append(rb)
+
+    # Fix missing ref table entries in model.tmdl
+    if missing_model_tables and model_path is not None and not dry_run:
+        missing_names = [missing_model_tables[k] for k in sorted(missing_model_tables.keys())]
+        do_add_refs = auto_add_model_refs
+        if not do_add_refs:
+            ans = input(
+                f"\n  {CLR_YELLOW}[MISSING REF TABLE IN model.tmdl]{CLR_RESET} "
+                f"Tables {missing_names} are used in relationships but missing from model.tmdl. Add them? (y/n): "
+            ).strip().lower()
+            do_add_refs = ans in ("y", "yes", "ya", "all")
+        if do_add_refs:
+            added_names = append_missing_ref_tables_to_model(model_path, missing_names)
+            if added_names:
+                issues.append(
+                    ValidationIssue(
+                        severity="FIXED",
+                        rel_id="(model.tmdl)",
+                        endpoints=", ".join(added_names),
+                        message=f"Added missing `ref table` entries to model.tmdl: {', '.join(added_names)}.",
+                    )
+                )
+        else:
+            for tn in missing_names:
                 issues.append(
                     ValidationIssue(
                         severity="WARNING",
-                        rel_id=rb.rel_id,
-                        endpoints=rb.display_endpoints,
-                        message=f"fromTable '{rb.from_table}' is missing `ref table` in model.tmdl.",
-                    )
-                )
-            if tt_norm not in model_ref_tables:
-                issues.append(
-                    ValidationIssue(
-                        severity="WARNING",
-                        rel_id=rb.rel_id,
-                        endpoints=rb.display_endpoints,
-                        message=f"toTable '{rb.to_table}' is missing `ref table` in model.tmdl.",
+                        rel_id="(model.tmdl)",
+                        endpoints=tn,
+                        message=f"Table '{tn}' is missing `ref table` in model.tmdl.",
                     )
                 )
 
-        # 8. Active relationship tracking
-        if rb.is_active and ft_norm != tt_norm:
-            t_pair = (min(ft_norm, tt_norm), max(ft_norm, tt_norm))
-            active_table_pairs.setdefault(t_pair, []).append(rb)
-            active_graph_edges.append((ft_norm, tt_norm, rb.rel_id))
+    # Pass 2: Fix multiple ACTIVE relationships between the same pair of tables
+    active_table_pairs: Dict[Tuple[str, str], List[RelationshipBlock]] = {}
+    for rb in kept_rels:
+        if rb.is_active and rb.from_table and rb.to_table:
+            ft_norm = rb.from_table.lower()
+            tt_norm = rb.to_table.lower()
+            if ft_norm != tt_norm:
+                t_pair = (min(ft_norm, tt_norm), max(ft_norm, tt_norm))
+                active_table_pairs.setdefault(t_pair, []).append(rb)
 
-    # Multiple active relationships between the same pair of tables
     for (ta, tb), active_rels in active_table_pairs.items():
-        if len(active_rels) > 1:
-            rel_list_str = ", ".join(f"{r.rel_id} ({r.display_endpoints})" for r in active_rels)
+        if len(active_rels) <= 1:
+            continue
+        rel_list_str = ", ".join(f"{r.rel_id} ({r.display_endpoints})" for r in active_rels)
+        if dry_run:
             issues.append(
                 ValidationIssue(
                     severity="ERROR",
@@ -1456,19 +1976,113 @@ def deep_validate_relationships(
                     message=f"Multiple ACTIVE relationships between tables '{ta}' and '{tb}': {rel_list_str}. Only one can be active.",
                 )
             )
+            continue
 
-    # Active graph cycle / ambiguity check
-    for cyc in find_active_relationship_cycles(active_graph_edges):
+        print(f"\n  {CLR_RED}[MULTIPLE ACTIVE RELATIONSHIPS]{CLR_RESET} Between '{ta}' and '{tb}':")
+        for idx_r, r_obj in enumerate(active_rels, 1):
+            print(f"    {idx_r} - Keep ACTIVE: {r_obj.rel_id} ({r_obj.display_endpoints})")
+        print("    s - Skip (leave both active as error)")
+        if auto_fix_all:
+            keep_idx = 0
+        else:
+            while True:
+                ans = input(f"  Which relationship should stay ACTIVE (1-{len(active_rels)}, or s): ").strip().lower()
+                if ans in ("s", "skip"):
+                    keep_idx = -1
+                    break
+                if ans.isdigit() and 1 <= int(ans) <= len(active_rels):
+                    keep_idx = int(ans) - 1
+                    break
+                print(f"  Invalid choice. Enter 1-{len(active_rels)} or s.")
+
+        if keep_idx < 0:
+            issues.append(
+                ValidationIssue(
+                    severity="ERROR",
+                    rel_id=active_rels[0].rel_id,
+                    endpoints=f"{ta} <-> {tb}",
+                    message=f"Multiple ACTIVE relationships between tables '{ta}' and '{tb}': {rel_list_str}. Only one can be active.",
+                )
+            )
+        else:
+            for idx_r, r_obj in enumerate(active_rels):
+                if idx_r != keep_idx:
+                    set_relationship_inactive(r_obj, eol)
+                    any_modified = True
+                    issues.append(
+                        ValidationIssue(
+                            severity="FIXED",
+                            rel_id=r_obj.rel_id,
+                            endpoints=r_obj.display_endpoints,
+                            message=f"Set `isActive: false` (kept '{active_rels[keep_idx].rel_id}' as the single active relationship between '{ta}' and '{tb}').",
+                        )
+                    )
+
+    # Pass 3: Fix active relationship cycles / directed filter ambiguities iteratively
+    while True:
+        ambiguities = find_active_filter_ambiguities(kept_rels)
+        if not ambiguities:
+            break
+
+        if dry_run:
+            for desc, amb_rels in ambiguities:
+                issues.append(
+                    ValidationIssue(
+                        severity="ERROR",
+                        rel_id="(graph)",
+                        endpoints=", ".join(r.rel_id for r in amb_rels),
+                        message=desc,
+                    )
+                )
+            break
+
+        desc, amb_rels = ambiguities[0]
+        if not amb_rels:
+            break
+
+        print(f"\n  {CLR_RED}[ACTIVE AMBIGUITY / CYCLE]{CLR_RESET} {desc}")
+        for idx_r, r_obj in enumerate(amb_rels, 1):
+            print(f"    {idx_r} - Set INACTIVE (`isActive: false`): {r_obj.rel_id} ({r_obj.display_endpoints})")
+        print("    s - Skip (leave ambiguity as error)")
+
+        if auto_fix_all:
+            deact_idx = len(amb_rels) - 1
+        else:
+            while True:
+                ans = input(f"  Which relationship should be set INACTIVE to resolve ambiguity (1-{len(amb_rels)}, or s): ").strip().lower()
+                if ans in ("s", "skip"):
+                    deact_idx = -1
+                    break
+                if ans.isdigit() and 1 <= int(ans) <= len(amb_rels):
+                    deact_idx = int(ans) - 1
+                    break
+                print(f"  Invalid choice. Enter 1-{len(amb_rels)} or s.")
+
+        if deact_idx < 0:
+            for d_rem, r_rem in ambiguities:
+                issues.append(
+                    ValidationIssue(
+                        severity="ERROR",
+                        rel_id="(graph)",
+                        endpoints=", ".join(r.rel_id for r in r_rem),
+                        message=d_rem,
+                    )
+                )
+            break
+
+        chosen_rel = amb_rels[deact_idx]
+        set_relationship_inactive(chosen_rel, eol)
+        any_modified = True
         issues.append(
             ValidationIssue(
-                severity="ERROR",
-                rel_id="(graph)",
-                endpoints=" <-> ".join(cyc),
-                message=f"Active relationship cycle/ambiguity detected across tables: {' <-> '.join(cyc)}.",
+                severity="FIXED",
+                rel_id=chosen_rel.rel_id,
+                endpoints=chosen_rel.display_endpoints,
+                message=f"Set `isActive: false` to resolve ambiguity ({desc}).",
             )
         )
 
-    return updated_rels, issues, any_modified
+    return kept_rels, issues, any_modified
 
 
 def collect_model_ref_tables(model_path: Optional[Path]) -> Optional[Set[str]]:
@@ -1491,6 +2105,8 @@ def fix_and_validate_relationships_bundle(
     dry_run: bool,
     preset_accept: Optional[str],
     auto_fix_casing: bool,
+    auto_fix_all: bool = False,
+    delete_broken: bool = False,
 ) -> Tuple[bool, List[ValidationIssue]]:
     """
     Option 2:
@@ -1508,16 +2124,7 @@ def fix_and_validate_relationships_bundle(
     table_schemas = load_table_schemas(bundle.table_files)
     model_refs = collect_model_ref_tables(bundle.model_tmdl)
 
-    segments = parse_file_segments(lines)
-    has_conflicts = any(seg.kind == "conflict" for seg in segments)
-
-    all_rels: List[RelationshipBlock] = []
-    for seg in segments:
-        if seg.kind == "normal":
-            all_rels.extend(parse_relationships_slice(seg.normal_lines, "existing"))
-        else:
-            all_rels.extend(parse_relationships_slice(seg.head_lines, "HEAD"))
-            all_rels.extend(parse_relationships_slice(seg.inc_lines, "INCOMING"))
+    all_rels, has_conflicts = extract_all_relationship_blocks_from_file(lines)
 
     print("\n" + CLR_CYAN + "=" * 80 + CLR_RESET)
     print(f"{CLR_BOLD}  OPTION 2: Fixing & Deep-Validating relationships.tmdl -> {rel_path}{CLR_RESET}")
@@ -1542,8 +2149,10 @@ def fix_and_validate_relationships_bundle(
             existing_idx = by_pair[cpair]
             match_reason = f"same endpoints ({rb.display_endpoints})"
         elif rb.norm_id in by_id:
-            existing_idx = by_id[rb.norm_id]
-            match_reason = f"same relationship ID '{rb.rel_id}'"
+            prev_cand = deduped_rels[by_id[rb.norm_id]]
+            if cpair is None or prev_cand.canonical_pair_key is None or cpair == prev_cand.canonical_pair_key:
+                existing_idx = by_id[rb.norm_id]
+                match_reason = f"same relationship ID '{rb.rel_id}'"
 
         if existing_idx is None:
             pos = len(deduped_rels)
@@ -1602,10 +2211,13 @@ def fix_and_validate_relationships_bundle(
     validated_rels, issues, val_modified = deep_validate_relationships(
         deduped_rels,
         table_schemas,
+        bundle.model_tmdl,
         model_refs,
         eol,
         dry_run=dry_run,
         auto_fix_casing=auto_fix_casing,
+        auto_fix_all=auto_fix_all,
+        delete_broken=delete_broken,
     )
 
     errors = [iss for iss in issues if iss.severity == "ERROR"]
@@ -1683,11 +2295,14 @@ def run_mode(
     dry_run: bool,
     preset_accept: Optional[str],
     auto_fix_casing: bool,
+    auto_fix_all: bool = False,
+    delete_broken: bool = False,
 ) -> None:
     models_modified = 0
     rels_modified = 0
     total_errors = 0
     total_warnings = 0
+    total_fixed = 0
 
     for b_idx, bundle in enumerate(bundles, 1):
         print(f"\n{CLR_BOLD}>>> Semantic Model Bundle [{b_idx}/{len(bundles)}]: {bundle.root_dir}{CLR_RESET}")
@@ -1697,12 +2312,18 @@ def run_mode(
                 models_modified += 1
         if mode in ("relationships", "both"):
             mod_r, issues = fix_and_validate_relationships_bundle(
-                bundle, dry_run=dry_run, preset_accept=preset_accept, auto_fix_casing=auto_fix_casing
+                bundle,
+                dry_run=dry_run,
+                preset_accept=preset_accept,
+                auto_fix_casing=auto_fix_casing,
+                auto_fix_all=auto_fix_all,
+                delete_broken=delete_broken,
             )
             if mod_r:
                 rels_modified += 1
             total_errors += sum(1 for i in issues if i.severity == "ERROR")
             total_warnings += sum(1 for i in issues if i.severity == "WARNING")
+            total_fixed += sum(1 for i in issues if i.severity == "FIXED")
 
     print("\n" + CLR_CYAN + "=" * 80 + CLR_RESET)
     print(CLR_BOLD + ("  DRY-RUN SUMMARY" if dry_run else "  FINAL SUMMARY") + CLR_RESET)
@@ -1712,13 +2333,14 @@ def run_mode(
         print(f"  model.tmdl files modified       : {models_modified}")
     if mode in ("relationships", "both"):
         print(f"  relationships.tmdl modified     : {rels_modified}")
+        print(f"  Deep validation fixed           : {total_fixed}")
         print(f"  Deep validation warnings        : {total_warnings}")
         print(f"  Deep validation errors          : {total_errors}")
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(
-        description="Fix model.tmdl (PBI_QueryOrder + case-insensitive ref tables) and relationships.tmdl (merge, dedup, A-to-Z deep validation)."
+        description="Fix model.tmdl (PBI_QueryOrder + case-insensitive ref tables) and relationships.tmdl (merge, dedup, A-to-Z deep validation + fixing)."
     )
     parser.add_argument("path", nargs="?", help="Path to PBIP project folder, definition folder, model.tmdl, or relationships.tmdl.")
     parser.add_argument(
@@ -1735,6 +2357,16 @@ def main() -> None:
         "--fix-casing",
         action="store_true",
         help="Automatically fix relationship fromColumn/toColumn casing mismatches against table .tmdl files.",
+    )
+    parser.add_argument(
+        "--auto-fix",
+        action="store_true",
+        help="Automatically fix deep-validation errors (casing, duplicate IDs, dataType, missing model refs, multiple active & cycles).",
+    )
+    parser.add_argument(
+        "--delete-broken",
+        action="store_true",
+        help="Automatically delete broken relationships (missing table/column or self-referencing).",
     )
     parser.add_argument(
         "--dry-run",
@@ -1759,9 +2391,9 @@ def main() -> None:
         print(f"No model.tmdl, relationships.tmdl, or table .tmdl files found under '{target_path}'.")
         return
 
-    if args.mode or args.dry_run or args.accept or args.fix_casing:
+    if args.mode or args.dry_run or args.accept or args.fix_casing or args.auto_fix or args.delete_broken:
         mode = args.mode or "both"
-        run_mode(bundles, mode, args.dry_run, args.accept, args.fix_casing)
+        run_mode(bundles, mode, args.dry_run, args.accept, args.fix_casing, args.auto_fix, args.delete_broken)
         return
 
     while True:
