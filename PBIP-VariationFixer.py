@@ -64,6 +64,36 @@ TMDL_OBJ_PATTERN = re.compile(
 )
 PROP_COLON_RE = re.compile(r"^(?P<indent>\s*)(?P<key>[A-Za-z_][A-Za-z0-9_]*)\s*:\s*(?P<val>.*?)(?P<eol>\r?\n|\r?)$")
 
+KNOWN_TMDL_COLON_PROPS = {
+    "lineagetag",
+    "sourcelineagetag",
+    "logicalid",
+    "sourcelogicalid",
+    "formatstring",
+    "formatstringdefinition",
+    "datatype",
+    "datacategory",
+    "summarizeby",
+    "sourcecolumn",
+    "sortbycolumn",
+    "sourceprovidertype",
+    "displayfolder",
+    "description",
+    "querygroup",
+    "mode",
+    "encoding",
+    "detail",
+    "defaulthierarchy",
+    "relationship",
+    "fromcolumn",
+    "tocolumn",
+    "isactive",
+    "dataview",
+    "expression",
+    "alternatesourceprecedence",
+    "resulttype",
+}
+
 KNOWN_BOOL_FLAGS = {
     "ishidden",
     "isdefault",
@@ -273,7 +303,10 @@ def _is_expr_exit_line(line: str, st: str, ind: int, expr_indent: int, expr_otyp
         # Note: for `table Name = ...`, table's own properties/columns are indented at > expr_indent
         if expr_otype == "table" and ind <= expr_indent:
             return False
-        if re.match(r"^(?:[a-z][A-Za-z0-9_]*\s*:|annotation\s|changedProperty\s*=|extendedProperty\s)", st):
+        m_col_p = re.match(r"^([a-z][A-Za-z0-9_]*)\s*:", st)
+        if m_col_p and m_col_p.group(1).lower() in KNOWN_TMDL_COLON_PROPS:
+            return True
+        if re.match(r"^(?:annotation\s|changedProperty\s*=|extendedProperty\s)", st):
             return True
         if re.match(r"^[A-Za-z_][A-Za-z0-9_]*$", st) and st.lower() in KNOWN_BOOL_FLAGS:
             return True
@@ -372,7 +405,8 @@ def index_model_for_variations(
     for fp in tmdl_files:
         try:
             _, lines = read_utf8_lines(fp)
-        except Exception:
+        except Exception as exc:
+            print(f"  {CLR_RED}[READ ERROR]{CLR_RESET} {fp}: {exc}")
             continue
         if any(l.strip().startswith(("<<<<<<<", "=======", ">>>>>>>")) for l in lines):
             conflict_files.add(fp)
@@ -484,12 +518,15 @@ def index_model_for_variations(
         while i < n:
             line = lines[i]
             st = line.strip()
+            if st.startswith("///") and not in_fence:
+                i += 1
+                continue
             if _is_tmdl_fence_line(st):
                 if st.count("```") % 2 == 1:
                     in_fence = not in_fence
                 i += 1
                 continue
-            if in_fence or not st or st.startswith("///"):
+            if in_fence or not st:
                 i += 1
                 continue
 
@@ -600,6 +637,13 @@ def _diagnose_variation(
                     f"`relationship: {v.rel_raw}` is defined on column '{cur_rel.from_col or '?'}' "
                     f"instead of current column '{v.table_exact}.{v.col_exact}'"
                 )
+            else:
+                ft_ex, fc_ex = parse_tmdl_dot_ref(cur_rel.from_raw)
+                if ft_ex != v.table_exact or fc_ex != v.col_exact:
+                    issues.append(
+                        f"`relationship: {v.rel_raw}` `fromColumn: {cur_rel.from_raw}` casing differs from "
+                        f"`{v.table_exact}.{v.col_exact}`"
+                    )
             if cur_rel.to_table and cur_rel.to_table not in tables:
                 issues.append(
                     f"`relationship: {v.rel_raw}` toTable '{cur_rel.to_table}' does not exist in tables/*.tmdl"
@@ -727,8 +771,14 @@ def process_variations(
             f"\n{CLR_BOLD}Model [{m_idx}/{len(grouped)}]: {model_root}{CLR_RESET}\n"
             f"  Indexed {len(tables)} table(s), {total_rels} relationship(s), {len(variations)} variation(s)"
         )
+        if variations:
+            by_file_counts: Dict[str, int] = {}
+            for _v in variations:
+                by_file_counts[_v.file_path.name] = by_file_counts.get(_v.file_path.name, 0) + 1
+            summary_list = ", ".join(f"{fn} ({cnt})" for fn, cnt in sorted(by_file_counts.items()))
+            print(f"  Variation inventory: {summary_list}")
         for cf in sorted(conflict_files):
-            print(f"  {CLR_YELLOW}[SKIPPED - GIT CONFLICTS]{CLR_RESET} {cf.name}")
+            print(f"  {CLR_YELLOW}[SKIPPED - GIT CONFLICTS]{CLR_RESET} {cf}")
 
         line_replacements: Dict[Path, Dict[int, str]] = {}
         lines_to_insert_after: Dict[Path, Dict[int, List[str]]] = {}
@@ -865,6 +915,25 @@ def process_variations(
                 )
                 hier_ref_str = f"{quote_tmdl_ident(t_hier.exact_name)}.{quote_tmdl_ident(best_hier)}"
                 _write_variation_prop(v, matching_rel.rid, hier_ref_str, eol)
+
+                # Also normalize exact casing on matching_rel.fromColumn / toColumn if needed
+                _, rel_lines = read_utf8_lines(matching_rel.file_path)
+                rel_eol = detect_eol(rel_lines)
+                canon_from = f"{quote_tmdl_ident(v.table_exact)}.{quote_tmdl_ident(v.col_exact)}"
+                if matching_rel.from_line_idx is not None and matching_rel.from_raw != canon_from:
+                    f_ind = rel_lines[matching_rel.from_line_idx][: len(rel_lines[matching_rel.from_line_idx]) - len(rel_lines[matching_rel.from_line_idx].lstrip())]
+                    line_replacements.setdefault(matching_rel.file_path, {})[matching_rel.from_line_idx] = (
+                        f"{f_ind}fromColumn: {canon_from}{rel_eol}"
+                    )
+                if matching_rel.to_line_idx is not None and matching_rel.to_col:
+                    exact_to_col = t_hier.columns.get(matching_rel.to_col) or matching_rel.to_col
+                    canon_to = f"{quote_tmdl_ident(t_hier.exact_name)}.{quote_tmdl_ident(exact_to_col)}"
+                    if matching_rel.to_raw != canon_to:
+                        t_ind = rel_lines[matching_rel.to_line_idx][: len(rel_lines[matching_rel.to_line_idx]) - len(rel_lines[matching_rel.to_line_idx].lstrip())]
+                        line_replacements.setdefault(matching_rel.file_path, {})[matching_rel.to_line_idx] = (
+                            f"{t_ind}toColumn: {canon_to}{rel_eol}"
+                        )
+
                 stats.issues_fixed += 1
                 stats.relinked_count += 1
                 print(f"    {CLR_GREEN}[FIXED]{CLR_RESET} Re-linked variation to relationship `{matching_rel.rid}`.")
