@@ -64,9 +64,15 @@ ID_LINE_PATTERN = re.compile(
 )
 
 JSON_NAME_PATTERN = re.compile(
-    r"^\s*\"(?P<key>name|displayName|id)\"\s*:\s*\"(?P<val>[^\"]+)\"\s*,?\s*$",
+    r'^\s*"(?P<key>column|queryRef|displayName|title|property|entity|source|name|id)"\s*:\s*"(?P<val>[^"]+)"\s*,?\s*$',
     re.IGNORECASE,
 )
+
+JSON_PARENT_KEY_PATTERN = re.compile(
+    r'^\s*"(?P<key>[^"]+)"\s*:\s*\{',
+)
+
+HEX_HASH_PATTERN = re.compile(r"^[0-9a-fA-F]{8,64}$")
 
 IGNORED_DIRS = {".git", "__pycache__", ".vs", "node_modules"}
 
@@ -423,13 +429,70 @@ def extract_tmdl_ids_in_slice(
     return found
 
 
-def parse_generic_conflict_blocks(lines: List[str]) -> List[ConflictBlock]:
-    """Parses Git conflict blocks in non-TMDL files (.platform, .json, .pbir, .pbip, etc.)."""
+def _resolve_json_scope_label(
+    props: Dict[str, str], parent_key: Optional[str], file_name: str
+) -> Tuple[Optional[Tuple[Tuple[str, str], ...]], Optional[str]]:
+    """
+    Determines a deterministic object-name owner_key for a JSON { ... } object scope.
+    Prioritizes human-readable identifiers (column, queryRef, displayName, title, etc.)
+    before falling back to non-hex 'name', 'id', or parent JSON key (e.g. 'config').
+    """
+    priority_keys = ("column", "queryref", "displayname", "title", "property", "entity", "source")
+    for pk in priority_keys:
+        if pk in props and props[pk].strip():
+            val = props[pk].strip()
+            return (("json_named", f"{pk}:{val.lower()}"),), f"{file_name} ({pk}: '{val}')"
+
+    for pk in ("name", "id"):
+        if pk in props and props[pk].strip():
+            val = props[pk].strip()
+            if not HEX_HASH_PATTERN.match(val):
+                return (("json_named", f"{pk}:{val.lower()}"),), f"{file_name} ({pk}: '{val}')"
+
+    # If only hex name/id exists (e.g. bookmark/visual hash), still use it if present
+    for pk in ("name", "id"):
+        if pk in props and props[pk].strip():
+            val = props[pk].strip()
+            return (("json_named", f"{pk}:{val.lower()}"),), f"{file_name} ({pk}: '{val}')"
+
+    if parent_key:
+        return (("json_key", parent_key.lower()),), f"{file_name} ({parent_key})"
+
+    return None, None
+
+
+def parse_json_blocks_and_existing_objects(
+    lines: List[str], file_name: str
+) -> Tuple[List[ConflictBlock], Dict[Tuple[Tuple[str, str], ...], List[ParsedIDLine]]]:
+    """
+    Single-pass JSON/platform scanner:
+    - Tracks enclosing JSON object scopes (parent key & identifying fields) at <<<<<<<.
+    - Extracts non-conflicted named IDs outside conflicts for matching across file.
+    """
     conflicts: List[ConflictBlock] = []
+    existing_ids: Dict[Tuple[Tuple[str, str], ...], List[ParsedIDLine]] = {}
+
+    # Stack of [parent_key, props_dict, pending_id_lines]
+    scope_stack: List[Tuple[Optional[str], Dict[str, str], List[Tuple[int, str]]]] = [
+        (None, {}, [])
+    ]
+
+    def finalize_scope(parent_k: Optional[str], props: Dict[str, str], pending: List[Tuple[int, str]]) -> None:
+        if not pending:
+            return
+        owner_key, owner_label = _resolve_json_scope_label(props, parent_k, file_name)
+        if not owner_key or not owner_label:
+            return
+        for l_idx, l_txt in pending:
+            parsed = parse_id_line(l_txt, l_idx, owner_key, owner_label)
+            if parsed:
+                existing_ids.setdefault(owner_key, []).append(parsed)
+
     i = 0
     n = len(lines)
     while i < n:
-        stripped = lines[i].strip()
+        line = lines[i]
+        stripped = line.strip()
         if stripped.startswith("<<<<<<<"):
             head_ref = stripped[7:].strip() or "HEAD"
             base_idx: Optional[int] = None
@@ -452,6 +515,13 @@ def parse_generic_conflict_blocks(lines: List[str]) -> List[ConflictBlock]:
                 j += 1
             if sep_idx is not None and end_idx is not None:
                 head_end = base_idx if base_idx is not None else sep_idx
+                # Snapshot enclosing scope metadata at conflict start
+                top_pk, top_props, _ = scope_stack[-1]
+                enc_stack: List[Tuple[int, str, str, str]] = []
+                if top_pk:
+                    enc_stack.append((0, "json_key", top_pk.lower(), top_pk))
+                for pk, pv in top_props.items():
+                    enc_stack.append((1, f"json_{pk}", pv.lower(), pv))
                 conflicts.append(
                     ConflictBlock(
                         start_line=i,
@@ -462,57 +532,129 @@ def parse_generic_conflict_blocks(lines: List[str]) -> List[ConflictBlock]:
                         incoming_ref=inc_ref,
                         head_indices=list(range(i + 1, head_end)),
                         inc_indices=list(range(sep_idx + 1, end_idx)),
-                        enclosing_stack=[],
+                        enclosing_stack=enc_stack,
                     )
                 )
                 i = end_idx + 1
                 continue
+
+        # Update JSON scope stack outside conflicts
+        m_pk = JSON_PARENT_KEY_PATTERN.match(line)
+        open_b = line.count("{")
+        close_b = line.count("}")
+        if open_b > 0:
+            for k_b in range(open_b):
+                pk = m_pk.group("key") if (k_b == 0 and m_pk) else None
+                scope_stack.append((pk, {}, []))
+
+        m_name = JSON_NAME_PATTERN.match(stripped)
+        if m_name:
+            scope_stack[-1][1][m_name.group("key").lower()] = m_name.group("val")
+
+        m_id = ID_LINE_PATTERN.match(line)
+        if m_id:
+            scope_stack[-1][2].append((i, line))
+
+        for _ in range(close_b):
+            if len(scope_stack) > 1:
+                pk, props, pending = scope_stack.pop()
+                finalize_scope(pk, props, pending)
+
         i += 1
-    return conflicts
+
+    while len(scope_stack) > 1:
+        pk, props, pending = scope_stack.pop()
+        finalize_scope(pk, props, pending)
+    if scope_stack:
+        pk, props, pending = scope_stack[0]
+        finalize_scope(pk, props, pending)
+
+    return conflicts, existing_ids
 
 
-def extract_json_ids_in_slice(lines: List[str], indices: List[int], file_name: str) -> List[ParsedIDLine]:
+def extract_json_ids_in_slice(
+    lines: List[str],
+    indices: List[int],
+    file_name: str,
+    enclosing_stack: List[Tuple[int, str, str, str]],
+    c_idx: int,
+) -> List[ParsedIDLine]:
     """
-    Extracts ID lines in a slice of a JSON/platform conflict block.
-    Tracks nearby displayName/id if multiple objects appear in the same slice,
-    and falls back to per-key occurrence index for single/platform objects.
+    Two-pass brace-scoped ID extractor for JSON/platform conflict slices.
+    Identifies each ID by its JSON object's name/column/displayName/parent-key
+    (whether the name appears before OR after the ID inside { ... }) so unequal
+    additions on either side never mis-pair different objects!
     """
-    found: List[ParsedIDLine] = []
-    key_counts: Dict[str, int] = {}
-    current_brace_depth = 0
-    scope_names: Dict[int, str] = {}
+    enc_parent_key: Optional[str] = None
+    enc_props: Dict[str, str] = {}
+    for _, kind, norm_v, orig_v in enclosing_stack:
+        if kind == "json_key":
+            enc_parent_key = orig_v
+        elif kind.startswith("json_"):
+            enc_props[kind[5:]] = orig_v
+
+    # Scope tuple: [parent_key, props_dict, list_of_(line_idx, line)]
+    root_scope: Tuple[Optional[str], Dict[str, str], List[Tuple[int, str]]] = (
+        enc_parent_key,
+        dict(enc_props),
+        [],
+    )
+    scope_stack: List[Tuple[Optional[str], Dict[str, str], List[Tuple[int, str]]]] = [root_scope]
+    finished_scopes: List[Tuple[Optional[str], Dict[str, str], List[Tuple[int, str]]]] = []
 
     for idx in indices:
         line = lines[idx]
         stripped = line.strip()
 
-        open_braces = line.count("{")
-        close_braces = line.count("}")
-        current_brace_depth = max(0, current_brace_depth + open_braces - close_braces)
+        m_pk = JSON_PARENT_KEY_PATTERN.match(line)
+        open_b = line.count("{")
+        close_b = line.count("}")
+
+        if open_b > 0:
+            for k_b in range(open_b):
+                pk = m_pk.group("key") if (k_b == 0 and m_pk) else None
+                scope_stack.append((pk, {}, []))
 
         m_name = JSON_NAME_PATTERN.match(stripped)
-        if m_name and m_name.group("key").lower() == "displayname":
-            scope_names[current_brace_depth] = m_name.group("val")
+        if m_name:
+            scope_stack[-1][1][m_name.group("key").lower()] = m_name.group("val")
 
-        # Check if line has an ID key
-        m_id = ID_LINE_PATTERN.match(line)
-        if m_id:
+        if ID_LINE_PATTERN.match(line):
+            scope_stack[-1][2].append((idx, line))
+
+        for _ in range(close_b):
+            if len(scope_stack) > 1:
+                finished_scopes.append(scope_stack.pop())
+
+    while scope_stack:
+        finished_scopes.append(scope_stack.pop())
+
+    found: List[ParsedIDLine] = []
+    anon_counts: Dict[str, int] = {}
+    for pk, props, pending in finished_scopes:
+        if not pending:
+            continue
+        owner_key, owner_label = _resolve_json_scope_label(props, pk, file_name)
+        for l_idx, l_txt in pending:
+            m_id = ID_LINE_PATTERN.match(l_txt)
+            if not m_id:
+                continue
             k_lower = m_id.group("key").lower()
-            occ = key_counts.get(k_lower, 0)
-            key_counts[k_lower] = occ + 1
-
-            disp = scope_names.get(current_brace_depth)
-            if disp:
-                owner_key: Tuple[Tuple[str, str], ...] = (("json_named", f"{disp.lower()}::{k_lower}"),)
-                owner_label = f"{file_name} ('{disp}')"
+            if owner_key and owner_label:
+                eff_key = owner_key
+                eff_label = owner_label
             else:
-                owner_key = (("json_occ", f"{k_lower}#{occ}"),)
-                owner_label = f"{file_name} ({m_id.group('key')})"
+                # Anonymous bare ID line inside a single conflict block
+                occ = anon_counts.get(k_lower, 0)
+                anon_counts[k_lower] = occ + 1
+                eff_key = (("json_anon", f"c{c_idx}:{k_lower}#{occ}"),)
+                eff_label = f"{file_name} ({m_id.group('key')})"
 
-            parsed = parse_id_line(line, idx, owner_key, owner_label)
+            parsed = parse_id_line(l_txt, l_idx, eff_key, eff_label)
             if parsed:
                 found.append(parsed)
 
+    found.sort(key=lambda item: item.line_idx)
     return found
 
 
@@ -521,1362 +663,160 @@ def find_id_matches_for_file(
 ) -> Tuple[List[ConflictBlock], List[IDConflictMatch]]:
     """
     Finds all ID conflict matches in a single file according to filter_mode ('both', 'lineage', 'logical_id').
+    Groups ALL occurrences strictly by object/column name (owner_key, id_key) across:
+    - within a single conflict block,
+    - across multiple conflict blocks (even if one conflict has 2 changes and another has 1), and
+    - against existing non-conflicted objects in the same file.
     """
     is_tmdl = file_path.suffix.lower() == ".tmdl"
 
     if is_tmdl:
         conflicts, existing_ids = parse_tmdl_blocks_and_existing_objects(lines)
     else:
-        conflicts = parse_generic_conflict_blocks(lines)
-        existing_ids = {}
+        conflicts, existing_ids = parse_json_blocks_and_existing_objects(lines, file_path.name)
 
     if not conflicts:
         return [], []
 
-    matches: List[IDConflictMatch] = []
-    # Unmatched ID occurrences across conflict blocks: (owner_key, id_key) -> list of (c_idx, side, side_ref, ParsedIDLine)
-    unmatched_by_key: Dict[Tuple[Tuple[Tuple[str, str], ...], str], List[Tuple[int, str, str, ParsedIDLine]]] = {}
+    # In TMDL files with a single table, normalize any table-less column/measure path so
+    # columns inside table-header conflicts still match columns under that table by name.
+    single_tmdl_table: Optional[Tuple[str, str]] = None
+    if is_tmdl:
+        found_tables: Set[Tuple[str, str]] = set()
+        for ok in existing_ids.keys():
+            if ok and ok[0][0] == "table":
+                found_tables.add(ok[0])
+        for c in conflicts:
+            for _, ot, on, _ in c.enclosing_stack:
+                if ot == "table":
+                    found_tables.add(("table", on))
+        if len(found_tables) == 1:
+            single_tmdl_table = next(iter(found_tables))
+
+    def norm_owner_key(ok: Tuple[Tuple[str, str], ...]) -> Tuple[Tuple[str, str], ...]:
+        if is_tmdl and single_tmdl_table and ok and ok[0][0] != "table" and ok[0][0] != "file":
+            return (single_tmdl_table,) + ok
+        return ok
+
+    # Unified grouping across ALL conflicts: (norm_owner_key, id_key) -> list of (c_idx, side, side_ref, ParsedIDLine)
+    grouped_occs: Dict[Tuple[Tuple[Tuple[str, str], ...], str], List[Tuple[int, str, str, ParsedIDLine]]] = {}
 
     for c_idx, conflict in enumerate(conflicts):
         if is_tmdl:
             head_ids = extract_tmdl_ids_in_slice(lines, conflict.head_indices, conflict.enclosing_stack)
             inc_ids = extract_tmdl_ids_in_slice(lines, conflict.inc_indices, conflict.enclosing_stack)
         else:
-            head_ids = extract_json_ids_in_slice(lines, conflict.head_indices, file_path.name)
-            inc_ids = extract_json_ids_in_slice(lines, conflict.inc_indices, file_path.name)
-
-        head_ids = [x for x in head_ids if should_include_key(x.key, filter_mode)]
-        inc_ids = [x for x in inc_ids if should_include_key(x.key, filter_mode)]
-
-        # Index by (owner_key, id_key)
-        head_map: Dict[Tuple[Tuple[Tuple[str, str], ...], str], List[ParsedIDLine]] = {}
-        inc_map: Dict[Tuple[Tuple[Tuple[str, str], ...], str], List[ParsedIDLine]] = {}
+            head_ids = extract_json_ids_in_slice(
+                lines, conflict.head_indices, file_path.name, conflict.enclosing_stack, c_idx
+            )
+            inc_ids = extract_json_ids_in_slice(
+                lines, conflict.inc_indices, file_path.name, conflict.enclosing_stack, c_idx
+            )
 
         for item in head_ids:
-            head_map.setdefault((item.owner_key, item.key), []).append(item)
-        for item in inc_ids:
-            inc_map.setdefault((item.owner_key, item.key), []).append(item)
-
-        matched_inc_line_indices: Set[int] = set()
-        matched_head_line_indices: Set[int] = set()
-
-        # 1. Match objects present on BOTH sides of the SAME conflict block
-        for composite_key, h_list in head_map.items():
-            i_list = inc_map.get(composite_key, [])
-            for h_item, i_item in zip(h_list, i_list):
-                matched_head_line_indices.add(h_item.line_idx)
-                matched_inc_line_indices.add(i_item.line_idx)
-                if h_item.value != i_item.value:
-                    matches.append(
-                        IDConflictMatch(
-                            conflict_idx=c_idx,
-                            category=get_category(h_item.key),
-                            id_key=h_item.raw_key,
-                            owner_label=h_item.owner_label,
-                            match_kind="within_conflict",
-                            head_line_idx=h_item.line_idx,
-                            inc_line_idx=i_item.line_idx,
-                            head_val=h_item.value,
-                            inc_val=i_item.value,
-                            head_ref=conflict.head_ref,
-                            incoming_ref=conflict.incoming_ref,
-                            conflict_start=conflict.start_line,
-                            conflict_end=conflict.end_line,
-                            sync_line_indices=[h_item.line_idx, i_item.line_idx],
-                            involved_conflicts={c_idx},
-                        )
-                    )
-
-        # Collect unmatched items for across-conflict and existing-object matching
-        for item in head_ids:
-            if item.line_idx not in matched_head_line_indices:
-                unmatched_by_key.setdefault((item.owner_key, item.key), []).append(
+            if should_include_key(item.key, filter_mode):
+                grouped_occs.setdefault((norm_owner_key(item.owner_key), item.key), []).append(
                     (c_idx, "HEAD", conflict.head_ref, item)
                 )
         for item in inc_ids:
-            if item.line_idx not in matched_inc_line_indices:
-                unmatched_by_key.setdefault((item.owner_key, item.key), []).append(
+            if should_include_key(item.key, filter_mode):
+                grouped_occs.setdefault((norm_owner_key(item.owner_key), item.key), []).append(
                     (c_idx, "INCOMING", conflict.incoming_ref, item)
                 )
 
-    # 2. Match unmatched TMDL objects ACROSS different conflict blocks and/or against EXISTING objects in table.tmdl
-    if is_tmdl:
-        for (owner_key, id_key), occs in unmatched_by_key.items():
-            if owner_key == (("file", "root"),):
-                continue
+    # Normalize existing_ids keys identically
+    norm_existing: Dict[Tuple[Tuple[str, str], ...], List[ParsedIDLine]] = {}
+    for ok, items in existing_ids.items():
+        norm_existing.setdefault(norm_owner_key(ok), []).extend(items)
 
-            ext_candidates = [e for e in existing_ids.get(owner_key, []) if e.key == id_key]
-            ext_item = ext_candidates[0] if len(ext_candidates) == 1 else None
+    matches: List[IDConflictMatch] = []
 
-            all_vals = {o[3].value for o in occs}
-            if ext_item is not None:
-                all_vals.add(ext_item.value)
+    for (owner_key, id_key), occs in grouped_occs.items():
+        if owner_key == (("file", "root"),):
+            continue
 
-            # Need at least 2 occurrences with differing values
-            total_occ_count = len(occs) + (1 if ext_item is not None else 0)
-            if total_occ_count < 2 or len(all_vals) <= 1:
-                continue
+        ext_candidates = [e for e in norm_existing.get(owner_key, []) if e.key == id_key]
+        ext_item = ext_candidates[0] if len(ext_candidates) == 1 else None
 
-            # Determine representative Outgoing (ext or first HEAD) and Incoming (first INCOMING or last occ)
-            head_occs = [o for o in occs if o[1] == "HEAD"]
-            inc_occs = [o for o in occs if o[1] == "INCOMING"]
+        all_vals = {o[3].value for o in occs}
+        if ext_item is not None:
+            all_vals.add(ext_item.value)
 
-            if ext_item is not None:
-                rep_head_idx = ext_item.line_idx
-                rep_head_val = ext_item.value
-                rep_head_ref = f"Existing {file_path.name}"
-                # Pick first occurrence whose value differs from ext_item (prefer INCOMING)
-                diff_inc = [o for o in inc_occs if o[3].value != ext_item.value]
-                rep_occ = diff_inc[0] if diff_inc else next(o for o in occs if o[3].value != ext_item.value)
-                rep_c_idx, rep_side, rep_side_ref, rep_item = rep_occ
-                rep_inc_idx = rep_item.line_idx
-                rep_inc_val = rep_item.value
-                rep_inc_ref = rep_side_ref if rep_side == "INCOMING" else f"{rep_side_ref} (Conflict #{rep_c_idx + 1})"
-                match_kind = "existing_vs_conflict"
-                primary_c_idx = rep_c_idx
-            else:
-                # Across two different conflict blocks!
-                rep_h_occ = head_occs[0] if head_occs else occs[0]
-                rep_i_occ = next(
-                    (o for o in inc_occs if o[3].value != rep_h_occ[3].value),
-                    next((o for o in occs if o[3].value != rep_h_occ[3].value), occs[-1]),
-                )
-                h_c_idx, _, h_ref, h_item = rep_h_occ
-                i_c_idx, _, i_ref, i_item = rep_i_occ
-                rep_head_idx = h_item.line_idx
-                rep_head_val = h_item.value
-                rep_head_ref = f"Conflict #{h_c_idx + 1} ({h_ref})"
-                rep_inc_idx = i_item.line_idx
-                rep_inc_val = i_item.value
-                rep_inc_ref = f"Conflict #{i_c_idx + 1} ({i_ref})"
-                match_kind = "across_conflicts"
-                primary_c_idx = h_c_idx
+        total_occ_count = len(occs) + (1 if ext_item is not None else 0)
+        if total_occ_count < 2 or len(all_vals) <= 1:
+            continue
 
-            sync_indices = [o[3].line_idx for o in occs]
-            if ext_item is not None:
-                sync_indices.append(ext_item.line_idx)
-            involved_cs = {o[0] for o in occs}
+        involved_cs = {o[0] for o in occs}
+        head_occs = [o for o in occs if o[1] == "HEAD"]
+        inc_occs = [o for o in occs if o[1] == "INCOMING"]
 
-            matches.append(
-                IDConflictMatch(
-                    conflict_idx=primary_c_idx,
-                    category=get_category(id_key),
-                    id_key=occs[0][3].raw_key,
-                    owner_label=occs[0][3].owner_label,
-                    match_kind=match_kind,
-                    head_line_idx=rep_head_idx,
-                    inc_line_idx=rep_inc_idx,
-                    head_val=rep_head_val,
-                    inc_val=rep_inc_val,
-                    head_ref=rep_head_ref,
-                    incoming_ref=rep_inc_ref,
-                    conflict_start=conflicts[primary_c_idx].start_line,
-                    conflict_end=conflicts[primary_c_idx].end_line,
-                    sync_line_indices=sync_indices,
-                    involved_conflicts=involved_cs,
-                )
+        if len(involved_cs) == 1 and ext_item is None and head_occs and inc_occs:
+            c_idx = next(iter(involved_cs))
+            h_item = head_occs[0][3]
+            i_item = next((o[3] for o in inc_occs if o[3].value != h_item.value), inc_occs[0][3])
+            match_kind = "within_conflict"
+            primary_c_idx = c_idx
+            rep_head_idx = h_item.line_idx
+            rep_head_val = h_item.value
+            rep_head_ref = conflicts[c_idx].head_ref
+            rep_inc_idx = i_item.line_idx
+            rep_inc_val = i_item.value
+            rep_inc_ref = conflicts[c_idx].incoming_ref
+        elif ext_item is not None:
+            rep_head_idx = ext_item.line_idx
+            rep_head_val = ext_item.value
+            rep_head_ref = f"Existing {file_path.name}"
+            diff_inc = [o for o in inc_occs if o[3].value != ext_item.value]
+            rep_occ = diff_inc[0] if diff_inc else next(o for o in occs if o[3].value != ext_item.value)
+            rep_c_idx, rep_side, rep_side_ref, rep_item = rep_occ
+            rep_inc_idx = rep_item.line_idx
+            rep_inc_val = rep_item.value
+            rep_inc_ref = rep_side_ref if rep_side == "INCOMING" else f"{rep_side_ref} (Conflict #{rep_c_idx + 1})"
+            match_kind = "existing_vs_conflict"
+            primary_c_idx = rep_c_idx
+        else:
+            rep_h_occ = head_occs[0] if head_occs else occs[0]
+            rep_i_occ = next(
+                (o for o in inc_occs if o[3].value != rep_h_occ[3].value),
+                next((o for o in occs if o[3].value != rep_h_occ[3].value), occs[-1]),
             )
+            h_c_idx, _, h_ref, h_item = rep_h_occ
+            i_c_idx, _, i_ref, i_item = rep_i_occ
+            rep_head_idx = h_item.line_idx
+            rep_head_val = h_item.value
+            rep_head_ref = f"Conflict #{h_c_idx + 1} ({h_ref})"
+            rep_inc_idx = i_item.line_idx
+            rep_inc_val = i_item.value
+            rep_inc_ref = f"Conflict #{i_c_idx + 1} ({i_ref})"
+            match_kind = "across_conflicts"
+            primary_c_idx = h_c_idx
 
+        sync_indices = [o[3].line_idx for o in occs]
+        if ext_item is not None:
+            sync_indices.append(ext_item.line_idx)
+
+        matches.append(
+            IDConflictMatch(
+                conflict_idx=primary_c_idx,
+                category=get_category(id_key),
+                id_key=occs[0][3].raw_key,
+                owner_label=occs[0][3].owner_label,
+                match_kind=match_kind,
+                head_line_idx=rep_head_idx,
+                inc_line_idx=rep_inc_idx,
+                head_val=rep_head_val,
+                inc_val=rep_inc_val,
+                head_ref=rep_head_ref,
+                incoming_ref=rep_inc_ref,
+                conflict_start=conflicts[primary_c_idx].start_line,
+                conflict_end=conflicts[primary_c_idx].end_line,
+                sync_line_indices=sync_indices,
+                involved_conflicts=involved_cs,
+            )
+        )
+
+    matches.sort(key=lambda m: (m.conflict_start, m.head_line_idx, m.inc_line_idx))
     return conflicts, matches
-
-
-def detect_file_eol(lines: List[str]) -> str:
-    for l in lines:
-        if l.endswith("\r\n"):
-            return "\r\n"
-    return "\n"
-
-
-def parse_column_entries(
-    lines: List[str],
-    indices: List[int],
-    prop_indent: Optional[int] = None,
-) -> Tuple[List[ColumnEntry], str]:
-    """
-    Parses a slice of lines inside a TMDL column body into logical ColumnEntry items
-    (flags, single-valued properties, changedProperty, annotation, extendedProperty, variation, comments).
-    Returns (entries, detected_prop_indent_str).
-    """
-    if not indices:
-        return [], "\t\t"
-
-    # Determine property indentation level
-    detected_indent_str = "\t\t"
-    if prop_indent is None:
-        min_ind = None
-        for idx in indices:
-            s = lines[idx].strip()
-            if not s:
-                continue
-            ws = lines[idx][: len(lines[idx]) - len(lines[idx].lstrip())]
-            ind = get_indent_level(ws)
-            if min_ind is None or ind < min_ind:
-                min_ind = ind
-                detected_indent_str = ws
-        prop_indent = min_ind if min_ind is not None else 8
-    else:
-        for idx in indices:
-            s = lines[idx].strip()
-            if s:
-                ws = lines[idx][: len(lines[idx]) - len(lines[idx].lstrip())]
-                if get_indent_level(ws) == prop_indent:
-                    detected_indent_str = ws
-                    break
-
-    groups: List[Tuple[List[str], List[int]]] = []
-    current_group: List[str] = []
-    current_idxs: List[int] = []
-    in_fence = False
-
-    for pos, idx in enumerate(indices):
-        line = lines[idx]
-        stripped = line.strip()
-
-        if stripped.startswith("```"):
-            in_fence = not in_fence
-            current_group.append(line)
-            current_idxs.append(idx)
-            continue
-
-        if in_fence:
-            current_group.append(line)
-            current_idxs.append(idx)
-            continue
-
-        if not stripped:
-            # Keep blank line inside current_group only if followed by a deeper-indented continuation
-            if current_group:
-                has_deeper_next = False
-                for nxt_idx in indices[pos + 1 :]:
-                    ns = lines[nxt_idx].strip()
-                    if ns:
-                        n_ws = lines[nxt_idx][: len(lines[nxt_idx]) - len(lines[nxt_idx].lstrip())]
-                        if get_indent_level(n_ws) > prop_indent:
-                            has_deeper_next = True
-                        break
-                if has_deeper_next:
-                    current_group.append(line)
-                    current_idxs.append(idx)
-                else:
-                    groups.append((current_group, current_idxs))
-                    current_group = []
-                    current_idxs = []
-            continue
-
-        ws = line[: len(line) - len(line.lstrip())]
-        ind = get_indent_level(ws)
-        if ind <= prop_indent:
-            if current_group:
-                groups.append((current_group, current_idxs))
-            current_group = [line]
-            current_idxs = [idx]
-        else:
-            current_group.append(line)
-            current_idxs.append(idx)
-
-    if current_group:
-        groups.append((current_group, current_idxs))
-
-    entries: List[ColumnEntry] = []
-    for grp, grp_idxs in groups:
-        # Trim trailing blank lines inside group
-        while grp and not grp[-1].strip():
-            grp.pop()
-            grp_idxs.pop()
-        if not grp:
-            continue
-
-        first = grp[0].strip()
-        norm_full = "\n".join(l.rstrip(" \t\r\n") for l in grp)
-
-        if first.startswith("///"):
-            entries.append(
-                ColumnEntry(
-                    key=("comment", first),
-                    kind="comment",
-                    raw_key="///",
-                    value=first,
-                    lines=grp,
-                    line_indices=grp_idxs,
-                )
-            )
-            continue
-
-        m_changed = re.match(r"^changedProperty\s*=\s*(.+)$", first, re.IGNORECASE)
-        if m_changed:
-            prop_name = m_changed.group(1).strip()
-            entries.append(
-                ColumnEntry(
-                    key=("changedproperty", prop_name.lower()),
-                    kind="multi",
-                    raw_key=f"changedProperty = {prop_name}",
-                    value=norm_full,
-                    lines=grp,
-                    line_indices=grp_idxs,
-                )
-            )
-            continue
-
-        m_annot = re.match(r"^annotation\s+([^=\s]+)(?:\s*=\s*(.*))?$", first, re.IGNORECASE)
-        if m_annot:
-            a_name = m_annot.group(1).strip().strip("'\"")
-            entries.append(
-                ColumnEntry(
-                    key=("annotation", a_name.lower()),
-                    kind="multi",
-                    raw_key=f"annotation {a_name}",
-                    value=norm_full,
-                    lines=grp,
-                    line_indices=grp_idxs,
-                )
-            )
-            continue
-
-        m_ext = re.match(r"^extendedProperty\s+([^=\s]+)(?:\s*=\s*(.*))?$", first, re.IGNORECASE)
-        if m_ext:
-            e_name = m_ext.group(1).strip().strip("'\"")
-            entries.append(
-                ColumnEntry(
-                    key=("extendedproperty", e_name.lower()),
-                    kind="multi",
-                    raw_key=f"extendedProperty {e_name}",
-                    value=norm_full,
-                    lines=grp,
-                    line_indices=grp_idxs,
-                )
-            )
-            continue
-
-        m_var = re.match(r"^variation\s+(.+)$", first, re.IGNORECASE)
-        if m_var:
-            v_name = extract_tmdl_object_name(m_var.group(1))
-            entries.append(
-                ColumnEntry(
-                    key=("variation", v_name.lower()),
-                    kind="multi",
-                    raw_key=f"variation {v_name}",
-                    value=norm_full,
-                    lines=grp,
-                    line_indices=grp_idxs,
-                )
-            )
-            continue
-
-        m_colon = re.match(r"^([A-Za-z_][A-Za-z0-9_]*)\s*:\s*(.*)$", first)
-        if m_colon:
-            k_raw = m_colon.group(1)
-            v_raw = m_colon.group(2).strip()
-            val_norm = v_raw if len(grp) == 1 else norm_full
-            entries.append(
-                ColumnEntry(
-                    key=("prop", k_raw.lower()),
-                    kind="prop",
-                    raw_key=k_raw,
-                    value=val_norm,
-                    lines=grp,
-                    line_indices=grp_idxs,
-                )
-            )
-            continue
-
-        m_eq = re.match(r"^([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.*)$", first)
-        if m_eq:
-            k_raw = m_eq.group(1)
-            entries.append(
-                ColumnEntry(
-                    key=("prop", k_raw.lower()),
-                    kind="prop",
-                    raw_key=k_raw,
-                    value=norm_full,
-                    lines=grp,
-                    line_indices=grp_idxs,
-                )
-            )
-            continue
-
-        if re.match(r"^[A-Za-z_][A-Za-z0-9_]*$", first):
-            entries.append(
-                ColumnEntry(
-                    key=("flag", first.lower()),
-                    kind="flag",
-                    raw_key=first,
-                    value=first.lower(),
-                    lines=grp,
-                    line_indices=grp_idxs,
-                )
-            )
-            continue
-
-        entries.append(
-            ColumnEntry(
-                key=("other", norm_full),
-                kind="other",
-                raw_key=first,
-                value=norm_full,
-                lines=grp,
-                line_indices=grp_idxs,
-            )
-        )
-
-    return entries, detected_indent_str
-
-
-def parse_columns_from_slice(
-    lines: List[str],
-    indices: List[int],
-    table_key: Tuple[str, str],
-) -> Tuple[bool, List[ParsedColumnBlock]]:
-    """
-    Parses a slice (e.g. HEAD or Incoming inside a conflict block) expecting ONLY TMDL column blocks.
-    Returns (is_pure_columns, list_of_ParsedColumnBlock).
-    If any non-column TMDL object is encountered, returns (False, []).
-    """
-    columns: List[ParsedColumnBlock] = []
-    pos = 0
-    n = len(indices)
-
-    while pos < n:
-        idx = indices[pos]
-        line = lines[idx]
-        stripped = line.strip()
-
-        if not stripped:
-            pos += 1
-            continue
-
-        doc_comments: List[str] = []
-        block_start = idx
-        while pos < n and lines[indices[pos]].strip().startswith("///"):
-            doc_comments.append(lines[indices[pos]])
-            pos += 1
-
-        while pos < n and not lines[indices[pos]].strip():
-            pos += 1
-
-        if pos >= n:
-            # Trailing comments only — not a column block
-            if doc_comments:
-                return False, []
-            break
-
-        hdr_idx = indices[pos]
-        hdr_line = lines[hdr_idx]
-        m_obj = TMDL_OBJECT_PATTERN.match(hdr_line)
-        if not m_obj or m_obj.group("type").lower() != "column":
-            return False, []
-
-        col_indent = get_indent_level(hdr_line[: len(hdr_line) - len(hdr_line.lstrip())])
-        col_name = extract_tmdl_object_name(m_obj.group("header") or "")
-        norm_name = col_name.lower()
-
-        pos += 1
-        body_indices: List[int] = []
-        in_fence = False
-        while pos < n:
-            cur_idx = indices[pos]
-            cur_line = lines[cur_idx]
-            cur_stripped = cur_line.strip()
-
-            if cur_stripped.startswith("```"):
-                in_fence = not in_fence
-                body_indices.append(cur_idx)
-                pos += 1
-                continue
-
-            if not in_fence and cur_stripped:
-                cur_ind = get_indent_level(cur_line[: len(cur_line) - len(cur_line.lstrip())])
-                if cur_ind <= col_indent:
-                    break
-            body_indices.append(cur_idx)
-            pos += 1
-
-        # Trim trailing blank lines from body_indices
-        while body_indices and not lines[body_indices[-1]].strip():
-            body_indices.pop()
-
-        # Separate DAX expression continuation lines (before first property/flag at property indent)
-        header_lines = [hdr_line]
-        prop_start_pos = 0
-        if "=" in (m_obj.group("header") or ""):
-            # For calculated columns, lines at deepest indent immediately after '=' before property lines are DAX
-            # Specifically, determine property indent from first prop/flag/annotation/changedProperty line
-            found_prop_indent: Optional[int] = None
-            for b_pos, b_idx in enumerate(body_indices):
-                bs = lines[b_idx].strip()
-                if not bs or bs.startswith("///"):
-                    continue
-                if (
-                    re.match(r"^(?:[A-Za-z_][A-Za-z0-9_]*\s*:|changedProperty\s*=|annotation\s+|extendedProperty\s+|variation\s+|isHidden\b|isKey\b|isNullable\b|isNameInferred\b|isDataTypeInferred\b|isAvailableInMdx\b|isDefaultLabel\b|isDefaultImage\b|isUnique\b|keepUniqueRows\b)", bs, re.IGNORECASE)
-                ):
-                    b_ws = lines[b_idx][: len(lines[b_idx]) - len(lines[b_idx].lstrip())]
-                    found_prop_indent = get_indent_level(b_ws)
-                    prop_start_pos = b_pos
-                    break
-            else:
-                prop_start_pos = len(body_indices)
-
-            for k in range(prop_start_pos):
-                header_lines.append(body_indices[k])
-            prop_indices = body_indices[prop_start_pos:]
-            entries, prop_indent_str = parse_column_entries(lines, prop_indices, found_prop_indent)
-        else:
-            entries, prop_indent_str = parse_column_entries(lines, body_indices, None)
-
-        end_line = (body_indices[-1] + 1) if body_indices else (hdr_idx + 1)
-        columns.append(
-            ParsedColumnBlock(
-                table_key=table_key,
-                col_name=col_name,
-                norm_name=norm_name,
-                start_line=block_start,
-                end_line=end_line,
-                doc_comments=doc_comments,
-                header_lines=header_lines,
-                entries=entries,
-                prop_indent_str=prop_indent_str,
-            )
-        )
-
-    return True, columns
-
-
-def collect_existing_tmdl_columns(
-    lines: List[str], conflicts: List[ConflictBlock]
-) -> Tuple[
-    Dict[Tuple[Tuple[str, str], str], ParsedColumnBlock],
-    Dict[int, List[ColumnEntry]],
-    Dict[int, int],
-]:
-    """
-    Scans lines OUTSIDE Git conflict blocks to extract:
-    1. Existing non-conflicted column blocks keyed by (table_key, norm_col_name).
-    2. For each conflict block whose enclosing object is a 'column', the column's outside entries
-       (both above start_line and below end_line) to prevent any duplicate properties.
-    3. Mapping from conflict index -> enclosing column header line index.
-    """
-    in_conflict_line: Set[int] = set()
-    conflict_by_start: Dict[int, int] = {}
-    for c_idx, c in enumerate(conflicts):
-        conflict_by_start[c.start_line] = c_idx
-        for li in range(c.start_line, c.end_line + 1):
-            in_conflict_line.add(li)
-
-    existing_cols: Dict[Tuple[Tuple[str, str], str], ParsedColumnBlock] = {}
-    enclosing_outside_entries: Dict[int, List[ColumnEntry]] = {}
-    enclosing_col_hdr_idx: Dict[int, int] = {}
-
-    current_table_key: Tuple[str, str] = ("file", "root")
-    current_table_indent = -1
-
-    i = 0
-    n = len(lines)
-    in_fence = False
-
-    while i < n:
-        if i in in_conflict_line:
-            i += 1
-            continue
-
-        line = lines[i]
-        stripped = line.strip()
-
-        if stripped.startswith("```"):
-            in_fence = not in_fence
-            i += 1
-            continue
-
-        if in_fence or not stripped:
-            i += 1
-            continue
-
-        ws = line[: len(line) - len(line.lstrip())]
-        ind = get_indent_level(ws)
-
-        if ind <= current_table_indent:
-            current_table_key = ("file", "root")
-            current_table_indent = -1
-
-        m_obj = TMDL_OBJECT_PATTERN.match(line)
-        if m_obj:
-            o_type = m_obj.group("type").lower()
-            o_name = extract_tmdl_object_name(m_obj.group("header") or "")
-            if o_type == "table":
-                current_table_key = ("table", o_name.lower())
-                current_table_indent = ind
-                i += 1
-                continue
-
-            if o_type == "column":
-                col_indent = ind
-                hdr_idx = i
-                # Collect all lines belonging to this column (tracking any enclosed conflicts)
-                j = i + 1
-                outside_body_indices: List[int] = []
-                enclosed_c_indices: List[int] = []
-                col_fence = False
-                while j < n:
-                    if j in conflict_by_start:
-                        c_idx = conflict_by_start[j]
-                        c = conflicts[c_idx]
-                        # Check if conflict stays indented inside this column
-                        inner_lines = c.head_indices + c.inc_indices
-                        has_outer_obj = any(
-                            lines[li].strip()
-                            and get_indent_level(lines[li][: len(lines[li]) - len(lines[li].lstrip())]) <= col_indent
-                            for li in inner_lines
-                        )
-                        if has_outer_obj:
-                            break
-                        enclosed_c_indices.append(c_idx)
-                        j = c.end_line + 1
-                        continue
-
-                    if j in in_conflict_line:
-                        j += 1
-                        continue
-
-                    cline = lines[j]
-                    cstrip = cline.strip()
-                    if cstrip.startswith("```"):
-                        col_fence = not col_fence
-                        outside_body_indices.append(j)
-                        j += 1
-                        continue
-                    if not col_fence and cstrip:
-                        cind = get_indent_level(cline[: len(cline) - len(cline.lstrip())])
-                        if cind <= col_indent:
-                            break
-                    outside_body_indices.append(j)
-                    j += 1
-
-                while outside_body_indices and not lines[outside_body_indices[-1]].strip():
-                    outside_body_indices.pop()
-
-                # Separate DAX expression header if calculated column
-                header_lines = [lines[hdr_idx]]
-                prop_indices = outside_body_indices
-                found_prop_indent: Optional[int] = None
-                if "=" in (m_obj.group("header") or ""):
-                    prop_start = len(outside_body_indices)
-                    for b_pos, b_idx in enumerate(outside_body_indices):
-                        bs = lines[b_idx].strip()
-                        if not bs or bs.startswith("///"):
-                            continue
-                        if re.match(
-                            r"^(?:[A-Za-z_][A-Za-z0-9_]*\s*:|changedProperty\s*=|annotation\s+|extendedProperty\s+|variation\s+|isHidden\b|isKey\b|isNullable\b|isNameInferred\b|isDataTypeInferred\b|isAvailableInMdx\b|isDefaultLabel\b|isDefaultImage\b|isUnique\b|keepUniqueRows\b)",
-                            bs,
-                            re.IGNORECASE,
-                        ):
-                            b_ws = lines[b_idx][: len(lines[b_idx]) - len(lines[b_idx].lstrip())]
-                            found_prop_indent = get_indent_level(b_ws)
-                            prop_start = b_pos
-                            break
-                    for k in range(prop_start):
-                        header_lines.append(outside_body_indices[k])
-                    prop_indices = outside_body_indices[prop_start:]
-
-                outside_entries, prop_indent_str = parse_column_entries(lines, prop_indices, found_prop_indent)
-
-                if enclosed_c_indices:
-                    for c_idx in enclosed_c_indices:
-                        enclosing_outside_entries[c_idx] = outside_entries
-                        enclosing_col_hdr_idx[c_idx] = hdr_idx
-                else:
-                    # Pure non-conflicted existing column
-                    key = (current_table_key, o_name.lower())
-                    if key not in existing_cols:
-                        end_ln = (outside_body_indices[-1] + 1) if outside_body_indices else (hdr_idx + 1)
-                        existing_cols[key] = ParsedColumnBlock(
-                            table_key=current_table_key,
-                            col_name=o_name,
-                            norm_name=o_name.lower(),
-                            start_line=hdr_idx,
-                            end_line=end_ln,
-                            doc_comments=[],
-                            header_lines=header_lines,
-                            entries=outside_entries,
-                            prop_indent_str=prop_indent_str,
-                        )
-                i = j
-                continue
-
-        i += 1
-
-    return existing_cols, enclosing_outside_entries, enclosing_col_hdr_idx
-
-
-def merge_column_entry_lists(
-    head_entries: List[ColumnEntry],
-    inc_entries: List[ColumnEntry],
-    outside_entries: List[ColumnEntry],
-    allow_outside_dupes_update: bool = False,
-) -> Tuple[List[ColumnEntry], List[PropertyValueConflict], bool]:
-    """
-    Merges head_entries and inc_entries while preventing any duplicate flags, properties,
-    changedProperty, or annotation entries (including against outside_entries).
-
-    Returns (merged_entries_only_for_conflict_site, value_conflicts, has_blocking_id_conflict).
-    """
-    outside_map: Dict[Tuple[str, str], ColumnEntry] = {}
-    for e in outside_entries:
-        if e.key not in outside_map:
-            outside_map[e.key] = e
-
-    head_map: Dict[Tuple[str, str], ColumnEntry] = {}
-    for e in head_entries:
-        if e.key not in head_map:
-            head_map[e.key] = e
-
-    inc_map: Dict[Tuple[str, str], ColumnEntry] = {}
-    for e in inc_entries:
-        if e.key not in inc_map:
-            inc_map[e.key] = e
-
-    # 1. Check if lineageTag / logicalId still conflicts (requires Option 1 first)
-    for id_k in ALL_ID_KEYS:
-        k = ("prop", id_k)
-        vals = {m[k].value for m in (head_map, inc_map, outside_map) if k in m}
-        if len(vals) > 1:
-            return [], [], True
-
-    # 2. Detect single-valued property or annotation value conflicts
-    value_conflicts: List[PropertyValueConflict] = []
-    seen_ordered: Set[Tuple[str, str]] = set()
-    all_keys_ordered: List[Tuple[str, str]] = []
-    for e in head_entries + inc_entries:
-        if e.key not in seen_ordered:
-            seen_ordered.add(e.key)
-            all_keys_ordered.append(e.key)
-
-    for k in all_keys_ordered:
-        h_e = head_map.get(k)
-        i_e = inc_map.get(k)
-        o_e = outside_map.get(k)
-
-        if h_e and i_e and h_e.value != i_e.value and h_e.kind in ("prop", "multi"):
-            value_conflicts.append(PropertyValueConflict(key=k, label=h_e.raw_key, head_entry=h_e, inc_entry=i_e))
-        elif o_e and h_e and o_e.value != h_e.value and h_e.kind in ("prop", "multi"):
-            value_conflicts.append(PropertyValueConflict(key=k, label=h_e.raw_key, head_entry=o_e, inc_entry=h_e))
-        elif o_e and i_e and o_e.value != i_e.value and i_e.kind in ("prop", "multi"):
-            value_conflicts.append(PropertyValueConflict(key=k, label=i_e.raw_key, head_entry=o_e, inc_entry=i_e))
-
-    # 3. Merge main entries (flags/props/comments/other) preserving relative order, then metadata entries
-    seen: Set[Tuple[str, str]] = set() if allow_outside_dupes_update else {e.key for e in outside_entries}
-
-    main_entries: List[ColumnEntry] = []
-    meta_entries: List[ColumnEntry] = []
-    meta_kinds = {"multi"}
-
-    # Deduplicate head_entries preserving order
-    head_main: List[ColumnEntry] = []
-    head_meta: List[ColumnEntry] = []
-    for e in head_entries:
-        if e.key in seen:
-            continue
-        seen.add(e.key)
-        if e.kind in meta_kinds:
-            head_meta.append(e)
-        else:
-            head_main.append(e)
-
-    # Walk inc_entries and insert new main entries near their predecessor in main_entries
-    main_entries = list(head_main)
-    last_anchor_idx = -1
-    for idx_i, e in enumerate(inc_entries):
-        if e.kind in meta_kinds:
-            if e.key not in seen:
-                seen.add(e.key)
-                meta_entries.append(e)
-            continue
-
-        if e.key in seen:
-            # Update anchor index if this entry exists in main_entries
-            for pos_m, me in enumerate(main_entries):
-                if me.key == e.key:
-                    last_anchor_idx = pos_m
-                    break
-            continue
-
-        seen.add(e.key)
-        insert_pos = last_anchor_idx + 1 if last_anchor_idx >= 0 else 0
-        # If there are following keys in inc_entries that match later in main_entries, place before first matching follower
-        if last_anchor_idx < 0:
-            for nxt_e in inc_entries[idx_i + 1 :]:
-                found_nxt = next((pm for pm, me in enumerate(main_entries) if me.key == nxt_e.key), None)
-                if found_nxt is not None:
-                    insert_pos = found_nxt
-                    break
-            else:
-                insert_pos = len(main_entries)
-        main_entries.insert(insert_pos, e)
-        last_anchor_idx = insert_pos
-
-    # Combine head_meta + new meta_entries
-    all_meta = head_meta + meta_entries
-    return main_entries + all_meta, value_conflicts, False
-
-
-def render_column_entries_lines(entries: List[ColumnEntry], eol: str, add_leading_blank_before_meta: bool = True) -> List[str]:
-    """Renders ColumnEntry list back to lines, placing blank lines cleanly around metadata entries."""
-    out: List[str] = []
-    prev_was_meta = False
-    for idx, e in enumerate(entries):
-        is_meta = e.kind == "multi"
-        if is_meta and (add_leading_blank_before_meta or prev_was_meta) and out and out[-1].strip():
-            out.append(eol)
-        out.extend(e.lines)
-        prev_was_meta = is_meta
-    return out
-
-
-def render_column_block(col: ParsedColumnBlock, eol: str) -> List[str]:
-    out: List[str] = []
-    out.extend(col.doc_comments)
-    out.extend(col.header_lines)
-    out.extend(render_column_entries_lines(col.entries, eol, add_leading_blank_before_meta=True))
-    return out
-
-
-def merge_two_column_blocks(
-    head_col: ParsedColumnBlock,
-    inc_col: ParsedColumnBlock,
-) -> Tuple[Optional[ParsedColumnBlock], List[PropertyValueConflict], bool]:
-    """Merges two ParsedColumnBlock instances with the same norm_name."""
-    value_conflicts: List[PropertyValueConflict] = []
-
-    h_hdr_norm = [l.rstrip(" \t\r\n") for l in head_col.header_lines]
-    i_hdr_norm = [l.rstrip(" \t\r\n") for l in inc_col.header_lines]
-    if h_hdr_norm != i_hdr_norm:
-        value_conflicts.append(
-            PropertyValueConflict(
-                key=("header", head_col.norm_name),
-                label=f"column '{head_col.col_name}' header/expression",
-                head_entry=None,
-                inc_entry=None,
-                head_lines=head_col.header_lines,
-                inc_lines=inc_col.header_lines,
-                is_header_conflict=True,
-            )
-        )
-
-    merged_entries, entry_conflicts, has_id_conflict = merge_column_entry_lists(
-        head_col.entries, inc_col.entries, []
-    )
-    if has_id_conflict:
-        return None, [], True
-
-    value_conflicts.extend(entry_conflicts)
-
-    # Deduplicate doc comments
-    seen_comments: Set[str] = set()
-    merged_comments: List[str] = []
-    for c_line in head_col.doc_comments + inc_col.doc_comments:
-        cn = c_line.strip()
-        if cn not in seen_comments:
-            seen_comments.add(cn)
-            merged_comments.append(c_line)
-
-    merged_col = ParsedColumnBlock(
-        table_key=head_col.table_key,
-        col_name=head_col.col_name,
-        norm_name=head_col.norm_name,
-        start_line=head_col.start_line,
-        end_line=head_col.end_line,
-        doc_comments=merged_comments,
-        header_lines=list(head_col.header_lines),
-        entries=merged_entries,
-        prop_indent_str=head_col.prop_indent_str,
-    )
-    return merged_col, value_conflicts, False
-
-
-def resolve_value_conflicts_interactive(
-    col_label: str,
-    merged_col: Optional[ParsedColumnBlock],
-    merged_entries: List[ColumnEntry],
-    value_conflicts: List[PropertyValueConflict],
-    preset_accept: Optional[str],
-) -> Optional[Tuple[Optional[ParsedColumnBlock], List[ColumnEntry]]]:
-    """
-    Prompts user for any conflicting single-valued property (e.g., formatString: A vs formatString: B)
-    so we never emit duplicate property keys. Returns None if user skips.
-    """
-    if not value_conflicts:
-        return merged_col, merged_entries
-
-    entry_map = {e.key: e for e in merged_entries}
-    for vc in value_conflicts:
-        if preset_accept in ("incoming", "outgoing"):
-            pick = preset_accept
-        else:
-            print(f"  {CLR_YELLOW}[PROPERTY VALUE CONFLICT]{CLR_RESET} {col_label} -> '{vc.label}' has different values:")
-            if vc.is_header_conflict:
-                print(f"    1 (Incoming): {''.join(vc.inc_lines or []).strip()}")
-                print(f"    2 (Outgoing): {''.join(vc.head_lines or []).strip()}")
-            else:
-                print(f"    1 (Incoming): {vc.inc_entry.value if vc.inc_entry else ''}")
-                print(f"    2 (Outgoing): {vc.head_entry.value if vc.head_entry else ''}")
-            while True:
-                ans = input("  Choose value to keep (1 = Incoming, 2 = Outgoing, s = Skip this conflict block): ").strip().lower()
-                if ans == "1":
-                    pick = "incoming"
-                    break
-                if ans == "2":
-                    pick = "outgoing"
-                    break
-                if ans in ("s", "skip"):
-                    return None
-                print("  Invalid choice. Enter 1, 2, or s.")
-
-        if vc.is_header_conflict and merged_col is not None:
-            merged_col.header_lines = list(vc.inc_lines if pick == "incoming" else vc.head_lines)  # type: ignore[arg-type]
-        elif not vc.is_header_conflict:
-            chosen = vc.inc_entry if pick == "incoming" else vc.head_entry
-            if chosen is not None:
-                replaced = False
-                for idx, e in enumerate(merged_entries):
-                    if e.key == vc.key:
-                        merged_entries[idx] = chosen
-                        replaced = True
-                        break
-                if not replaced and vc.key not in entry_map:
-                    merged_entries.append(chosen)
-
-    if merged_col is not None:
-        merged_col.entries = merged_entries
-    return merged_col, merged_entries
-
-
-def apply_range_replacements(
-    lines: List[str], replacements: Dict[Tuple[int, int], List[str]], eol: str
-) -> List[str]:
-    """Applies non-overlapping (start, end) line-range replacements cleanly."""
-    if not replacements:
-        return lines
-
-    sorted_ranges = sorted(replacements.keys())
-    out: List[str] = []
-    cursor = 0
-    for start, end in sorted_ranges:
-        if start > cursor:
-            out.extend(lines[cursor:start])
-        rep = replacements[(start, end)]
-        out.extend(rep)
-        cursor = end
-    if cursor < len(lines):
-        out.extend(lines[cursor:])
-
-    # Collapse 3+ consecutive blank lines down to 1 blank line
-    cleaned: List[str] = []
-    blank_run = 0
-    for l in out:
-        if not l.strip():
-            blank_run += 1
-            if blank_run <= 1:
-                cleaned.append(eol if l.endswith("\n") else l)
-        else:
-            blank_run = 0
-            cleaned.append(l)
-    return cleaned
-
-
-def process_merge_columns(
-    target_files: List[Path],
-    dry_run: bool,
-    preset_accept: Optional[str],
-    auto_merge_all: bool,
-    stats: Stats,
-) -> None:
-    """
-    Option 2: Merges additions (like isHidden, formatString, annotation, changedProperty, etc.)
-    STRICTLY for TMDL column conflicts once LineageTags are synced, preventing all duplicate
-    properties and duplicate column definitions.
-    """
-    auto_yes = auto_merge_all
-    quit_requested = False
-
-    print("\n" + CLR_CYAN + "=" * 80 + CLR_RESET)
-    print(f"{CLR_BOLD}  PBIP TMDL Column Addition Merger (Option 2 — Columns Only, Zero Duplicates){CLR_RESET}")
-    if dry_run:
-        print(f"  {CLR_YELLOW}[DRY-RUN MODE] No files will be modified.{CLR_RESET}")
-    print(CLR_CYAN + "=" * 80 + CLR_RESET)
-
-    tmdl_files = [f for f in target_files if f.suffix.lower() == ".tmdl"]
-    total_files = len(tmdl_files)
-
-    for f_idx, file_path in enumerate(tmdl_files, 1):
-        if quit_requested:
-            break
-
-        try:
-            with open(file_path, "rb") as f:
-                chunk = f.read(8192)
-                if b"\x00" in chunk:
-                    stats.files_skipped_binary += 1
-                    continue
-                f.seek(0)
-                raw_bytes = f.read()
-        except Exception:
-            stats.files_skipped_binary += 1
-            continue
-
-        has_bom = raw_bytes.startswith(b"\xef\xbb\xbf")
-        try:
-            content = (raw_bytes[3:] if has_bom else raw_bytes).decode("utf-8")
-        except UnicodeDecodeError:
-            stats.files_skipped_binary += 1
-            continue
-
-        stats.files_scanned += 1
-        if "<<<<<<<" not in content:
-            continue
-
-        lines = content.splitlines(keepends=True)
-        eol = detect_file_eol(lines)
-        conflicts, _ = parse_tmdl_blocks_and_existing_objects(lines)
-        if not conflicts:
-            continue
-
-        stats.files_with_conflicts += 1
-        existing_cols, enclosing_outside_entries, enclosing_col_hdr_idx = collect_existing_tmdl_columns(lines, conflicts)
-
-        replacements: Dict[Tuple[int, int], List[str]] = {}
-        existing_col_updates: Dict[Tuple[Tuple[str, str], str], ParsedColumnBlock] = {}
-        emitted_blocks_by_range: Dict[Tuple[int, int], List[ParsedColumnBlock]] = {}
-        emitted_col_owner: Dict[Tuple[Tuple[str, str], str], Tuple[Tuple[int, int], int]] = {}
-        enclosing_seen_entries: Dict[int, List[ColumnEntry]] = {}
-        file_modified = False
-
-        print(f"\n{CLR_BOLD}File [{f_idx}/{total_files}]: {file_path}{CLR_RESET}")
-
-        for c_idx_0, conflict in enumerate(conflicts):
-            if quit_requested:
-                break
-            c_idx = c_idx_0 + 1
-
-            enclosing_is_column = (
-                bool(conflict.enclosing_stack) and conflict.enclosing_stack[-1][1] == "column"
-            )
-            table_key = next(
-                (("table", item[2]) for item in conflict.enclosing_stack if item[1] == "table"),
-                ("file", "root"),
-            )
-
-            # Determine if this conflict block is Type 1 (inside enclosing column) or Type 2 (whole column blocks)
-            has_obj_hdr_inside = any(
-                TMDL_OBJECT_PATTERN.match(lines[li])
-                for li in (conflict.head_indices + conflict.inc_indices)
-            )
-
-            if enclosing_is_column and not has_obj_hdr_inside:
-                # TYPE 1: Property/flag conflict inside an enclosing column
-                col_disp = conflict.enclosing_stack[-1][3]
-                hdr_id = enclosing_col_hdr_idx.get(c_idx_0, -1)
-                base_outside = enclosing_outside_entries.get(c_idx_0, [])
-                prior_merged = enclosing_seen_entries.get(hdr_id, []) if hdr_id >= 0 else []
-                outside_entries = base_outside + prior_merged
-                head_entries, _ = parse_column_entries(lines, conflict.head_indices)
-                inc_entries, _ = parse_column_entries(lines, conflict.inc_indices)
-
-                merged_entries, val_conflicts, has_id_conflict = merge_column_entry_lists(
-                    head_entries, inc_entries, outside_entries
-                )
-
-                stats.col_conflicts_found += 1
-                if has_id_conflict:
-                    stats.col_conflicts_skipped += 1
-                    print(
-                        f"  {CLR_RED}[SKIPPED]{CLR_RESET} Conflict {c_idx}/{len(conflicts)} inside column '{col_disp}' "
-                        f"(lines {conflict.start_line + 1}-{conflict.end_line + 1}): "
-                        f"LineageTag/LogicalId still differs — run Option 1 first."
-                    )
-                    continue
-
-                rendered = render_column_entries_lines(
-                    merged_entries, eol, add_leading_blank_before_meta=bool(outside_entries)
-                )
-
-                print(
-                    f"\n  {CLR_BOLD}Column Conflict {c_idx}/{len(conflicts)}{CLR_RESET}: "
-                    f"inside column '{col_disp}' (lines {conflict.start_line + 1}-{conflict.end_line + 1})"
-                )
-                print(f"    {CLR_CYAN}Outgoing [{conflict.head_ref}]:{CLR_RESET}")
-                for li in conflict.head_indices:
-                    print(f"      {CLR_RED}{lines[li].rstrip()}{CLR_RESET}")
-                print(f"    {CLR_CYAN}Incoming [{conflict.incoming_ref}]:{CLR_RESET}")
-                for li in conflict.inc_indices:
-                    print(f"      {CLR_GREEN}{lines[li].rstrip()}{CLR_RESET}")
-                print(f"    {CLR_CYAN}Merged Preview (deduplicated):{CLR_RESET}")
-                if rendered:
-                    for rl in rendered:
-                        print(f"      {CLR_YELLOW}{rl.rstrip()}{CLR_RESET}")
-                else:
-                    print(f"      {CLR_DIM}(all entries already present in column '{col_disp}' — markers will be cleanly removed){CLR_RESET}")
-
-                if dry_run:
-                    continue
-
-                res = resolve_value_conflicts_interactive(
-                    f"column '{col_disp}'", None, merged_entries, val_conflicts, preset_accept
-                )
-                if res is None:
-                    stats.col_conflicts_skipped += 1
-                    print(f"  {CLR_YELLOW}Skipped.{CLR_RESET}")
-                    continue
-                _, merged_entries = res
-
-                # If any value conflict involved an outside entry and user picked the new value,
-                # update that outside entry in-place and keep it out of merged_entries to avoid duplicates.
-                outside_by_key = {e.key: e for e in outside_entries}
-                for vc in val_conflicts:
-                    if vc.key in outside_by_key:
-                        oe = outside_by_key[vc.key]
-                        chosen_entry = next((e for e in merged_entries if e.key == vc.key), None)
-                        if chosen_entry is not None and oe.line_indices:
-                            replacements[(oe.line_indices[0], oe.line_indices[-1] + 1)] = list(chosen_entry.lines)
-                            merged_entries = [e for e in merged_entries if e.key != vc.key]
-
-                if not auto_yes:
-                    while True:
-                        ans = input("  Merge & resolve this column conflict? (y = Yes, ya = Yes to ALL, s = Skip, q = Save & quit): ").strip().lower()
-                        if ans in ("y", "1", "yes"):
-                            break
-                        if ans in ("ya", "a", "all"):
-                            auto_yes = True
-                            break
-                        if ans in ("s", "skip"):
-                            stats.col_conflicts_skipped += 1
-                            merged_entries = None  # type: ignore[assignment]
-                            break
-                        if ans in ("q", "quit"):
-                            quit_requested = True
-                            stats.col_conflicts_skipped += 1
-                            merged_entries = None  # type: ignore[assignment]
-                            break
-                        print("  Invalid choice. Enter y, ya, s, or q.")
-
-                if merged_entries is None:
-                    continue
-
-                rendered = render_column_entries_lines(
-                    merged_entries, eol, add_leading_blank_before_meta=bool(outside_entries)
-                )
-                replacements[(conflict.start_line, conflict.end_line + 1)] = rendered
-                if hdr_id >= 0:
-                    enclosing_seen_entries.setdefault(hdr_id, []).extend(merged_entries)
-                stats.col_conflicts_merged += 1
-                file_modified = True
-                print(f"  {CLR_GREEN}[MERGED]{CLR_RESET} Resolved column '{col_disp}' conflict.")
-
-            else:
-                # TYPE 2: Whole column block(s) inside conflict markers
-                head_pure, head_cols = parse_columns_from_slice(lines, conflict.head_indices, table_key)
-                inc_pure, inc_cols = parse_columns_from_slice(lines, conflict.inc_indices, table_key)
-
-                if not head_pure or not inc_pure or (not head_cols and not inc_cols):
-                    stats.blocks_untouched_other += 1
-                    print(
-                        f"  {CLR_DIM}[SKIPPED - Non-column object]{CLR_RESET} Conflict {c_idx}/{len(conflicts)} "
-                        f"(lines {conflict.start_line + 1}-{conflict.end_line + 1}) stays untouched."
-                    )
-                    continue
-
-                stats.col_conflicts_found += 1
-
-                # Merge columns by norm_name across HEAD and Incoming (preventing duplicates)
-                merged_by_name: Dict[str, ParsedColumnBlock] = {}
-                ordered_names: List[str] = []
-                all_val_conflicts: List[Tuple[str, List[PropertyValueConflict]]] = []
-                blocked_by_id = False
-
-                for col in head_cols:
-                    if col.norm_name not in merged_by_name:
-                        merged_by_name[col.norm_name] = col
-                        ordered_names.append(col.norm_name)
-                    else:
-                        mc, vc, id_err = merge_two_column_blocks(merged_by_name[col.norm_name], col)
-                        if id_err or mc is None:
-                            blocked_by_id = True
-                            break
-                        merged_by_name[col.norm_name] = mc
-                        if vc:
-                            all_val_conflicts.append((col.norm_name, vc))
-
-                if not blocked_by_id:
-                    for col in inc_cols:
-                        if col.norm_name not in merged_by_name:
-                            merged_by_name[col.norm_name] = col
-                            ordered_names.append(col.norm_name)
-                        else:
-                            mc, vc, id_err = merge_two_column_blocks(merged_by_name[col.norm_name], col)
-                            if id_err or mc is None:
-                                blocked_by_id = True
-                                break
-                            merged_by_name[col.norm_name] = mc
-                            if vc:
-                                all_val_conflicts.append((col.norm_name, vc))
-
-                # Also check against existing columns outside conflicts AND columns already emitted by earlier conflicts in the same table.tmdl
-                existing_merges: List[Tuple[str, ParsedColumnBlock, ParsedColumnBlock]] = []
-                earlier_conflict_merges: List[Tuple[str, Tuple[int, int], int, ParsedColumnBlock]] = []
-                if not blocked_by_id:
-                    for cname in ordered_names:
-                        ext_key = (table_key, cname)
-                        ext_col = existing_col_updates.get(ext_key) or existing_cols.get(ext_key)
-                        if ext_col is not None:
-                            mc, vc, id_err = merge_two_column_blocks(ext_col, merged_by_name[cname])
-                            if id_err or mc is None:
-                                blocked_by_id = True
-                                break
-                            existing_merges.append((cname, ext_col, mc))
-                            if vc:
-                                all_val_conflicts.append((cname, vc))
-                        elif ext_key in emitted_col_owner:
-                            prev_range, prev_pos = emitted_col_owner[ext_key]
-                            prev_col = emitted_blocks_by_range[prev_range][prev_pos]
-                            mc, vc, id_err = merge_two_column_blocks(prev_col, merged_by_name[cname])
-                            if id_err or mc is None:
-                                blocked_by_id = True
-                                break
-                            earlier_conflict_merges.append((cname, prev_range, prev_pos, mc))
-                            if vc:
-                                all_val_conflicts.append((cname, vc))
-
-                if blocked_by_id:
-                    stats.col_conflicts_skipped += 1
-                    print(
-                        f"  {CLR_RED}[SKIPPED]{CLR_RESET} Conflict {c_idx}/{len(conflicts)} "
-                        f"(lines {conflict.start_line + 1}-{conflict.end_line + 1}): "
-                        f"LineageTag/LogicalId still differs — run Option 1 first."
-                    )
-                    continue
-
-                col_names_str = ", ".join(merged_by_name[n].col_name for n in ordered_names)
-                print(
-                    f"\n  {CLR_BOLD}Column Conflict {c_idx}/{len(conflicts)}{CLR_RESET}: "
-                    f"[{col_names_str}] (lines {conflict.start_line + 1}-{conflict.end_line + 1})"
-                )
-                for cname, _, _ in existing_merges:
-                    print(
-                        f"    {CLR_YELLOW}[DEDUP WITH EXISTING]{CLR_RESET} Column '{merged_by_name[cname].col_name}' "
-                        f"already exists in {file_path.name} — will merge additions into existing column."
-                    )
-                for cname, _, _, _ in earlier_conflict_merges:
-                    print(
-                        f"    {CLR_YELLOW}[DEDUP ACROSS CONFLICTS]{CLR_RESET} Column '{merged_by_name[cname].col_name}' "
-                        f"appeared in an earlier conflict block — will merge additions from both sides into one column."
-                    )
-
-                if dry_run:
-                    continue
-
-                # Resolve any property-level value conflicts before confirming
-                vc_by_name: Dict[str, List[PropertyValueConflict]] = {}
-                for cname, vc_list in all_val_conflicts:
-                    vc_by_name.setdefault(cname, []).extend(vc_list)
-
-                skipped_block = False
-                for cname, vc_list in vc_by_name.items():
-                    target_col = next(
-                        (mc for n2, _, mc in existing_merges if n2 == cname),
-                        next(
-                            (mc for n2, _, _, mc in earlier_conflict_merges if n2 == cname),
-                            merged_by_name[cname],
-                        ),
-                    )
-                    res = resolve_value_conflicts_interactive(
-                        f"column '{target_col.col_name}'", target_col, target_col.entries, vc_list, preset_accept
-                    )
-                    if res is None:
-                        skipped_block = True
-                        break
-                    updated_col, _ = res
-                    if updated_col is not None:
-                        merged_by_name[cname] = updated_col
-                        for idx_em, (n2, ext_c, _) in enumerate(existing_merges):
-                            if n2 == cname:
-                                existing_merges[idx_em] = (n2, ext_c, updated_col)
-                        for idx_ec, (n2, pr, pp, _) in enumerate(earlier_conflict_merges):
-                            if n2 == cname:
-                                earlier_conflict_merges[idx_ec] = (n2, pr, pp, updated_col)
-
-                if skipped_block:
-                    stats.col_conflicts_skipped += 1
-                    print(f"  {CLR_YELLOW}Skipped.{CLR_RESET}")
-                    continue
-
-                if not auto_yes:
-                    while True:
-                        ans = input("  Merge & resolve this column conflict? (y = Yes, ya = Yes to ALL, s = Skip, q = Save & quit): ").strip().lower()
-                        if ans in ("y", "1", "yes"):
-                            break
-                        if ans in ("ya", "a", "all"):
-                            auto_yes = True
-                            break
-                        if ans in ("s", "skip"):
-                            skipped_block = True
-                            stats.col_conflicts_skipped += 1
-                            break
-                        if ans in ("q", "quit"):
-                            quit_requested = True
-                            skipped_block = True
-                            stats.col_conflicts_skipped += 1
-                            break
-                        print("  Invalid choice. Enter y, ya, s, or q.")
-
-                if skipped_block:
-                    continue
-
-                # Apply existing column updates, earlier conflict merges, and emit remaining columns
-                merged_into_prior = {cname for cname, _, _ in existing_merges} | {
-                    cname for cname, _, _, _ in earlier_conflict_merges
-                }
-                for cname, ext_col, updated_ext_col in existing_merges:
-                    ext_key = (table_key, cname)
-                    existing_col_updates[ext_key] = updated_ext_col
-                    replacements[(ext_col.start_line, ext_col.end_line)] = render_column_block(updated_ext_col, eol)
-
-                touched_prev_ranges: Set[Tuple[int, int]] = set()
-                for cname, prev_range, prev_pos, updated_prev_col in earlier_conflict_merges:
-                    emitted_blocks_by_range[prev_range][prev_pos] = updated_prev_col
-                    touched_prev_ranges.add(prev_range)
-
-                for prev_range in touched_prev_ranges:
-                    re_rendered: List[str] = []
-                    for blk in emitted_blocks_by_range[prev_range]:
-                        if re_rendered:
-                            re_rendered.append(eol)
-                        re_rendered.extend(render_column_block(blk, eol))
-                    replacements[prev_range] = re_rendered
-
-                cur_range = (conflict.start_line, conflict.end_line + 1)
-                emitted_list: List[ParsedColumnBlock] = []
-                emitted_lines: List[str] = []
-                for cname in ordered_names:
-                    if cname in merged_into_prior:
-                        continue
-                    col_obj = merged_by_name[cname]
-                    emitted_col_owner[(table_key, cname)] = (cur_range, len(emitted_list))
-                    emitted_list.append(col_obj)
-                    if emitted_lines:
-                        emitted_lines.append(eol)
-                    emitted_lines.extend(render_column_block(col_obj, eol))
-
-                emitted_blocks_by_range[cur_range] = emitted_list
-                replacements[cur_range] = emitted_lines
-                stats.col_conflicts_merged += 1
-                file_modified = True
-                print(f"  {CLR_GREEN}[MERGED]{CLR_RESET} Resolved TMDL column conflict for [{col_names_str}].")
-
-        if file_modified and not dry_run:
-            final_lines = apply_range_replacements(lines, replacements, eol)
-            encoded = "".join(final_lines).encode("utf-8")
-            if has_bom:
-                encoded = b"\xef\xbb\xbf" + encoded
-            with open(file_path, "wb") as f:
-                f.write(encoded)
-            stats.files_modified += 1
-            print(f"  {CLR_GREEN}[SAVED]{CLR_RESET} {file_path}")
 
 
 def detect_file_eol(lines: List[str]) -> str:
