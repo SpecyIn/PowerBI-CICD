@@ -22,12 +22,13 @@ Standard Library Only — Zero external dependencies required.
 """
 
 import argparse
+import json
 import os
 import re
 import sys
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Dict, List, Optional, Set, Tuple
+from typing import Any, Dict, List, Optional, Set, Tuple
 
 # Enable ANSI escape sequences on Windows console
 if sys.platform == "win32":
@@ -136,6 +137,9 @@ class Stats:
     col_conflicts_found: int = 0
     col_conflicts_merged: int = 0
     col_conflicts_skipped: int = 0
+    culture_conflicts_found: int = 0
+    culture_files_merged: int = 0
+    culture_files_skipped: int = 0
 
 
 @dataclass
@@ -1775,23 +1779,32 @@ def process_merge_columns(
             enclosing_is_column = (
                 bool(conflict.enclosing_stack) and conflict.enclosing_stack[-1][1] == "column"
             )
+            enclosing_has_column = any(item[1] == "column" for item in conflict.enclosing_stack)
+            enclosing_is_table = (
+                bool(conflict.enclosing_stack) and conflict.enclosing_stack[-1][1] == "table"
+            )
             table_key = next(
                 (("table", item[2]) for item in conflict.enclosing_stack if item[1] == "table"),
                 ("file", "root"),
             )
 
-            # Determine if this conflict block is Type 1 (inside enclosing column) or Type 2 (whole column blocks)
+            # Determine if this conflict block is Type 1 (inside enclosing column/sub-block) or Type 2 (whole column blocks)
             has_obj_hdr_inside = any(
                 TMDL_OBJECT_PATTERN.match(lines[li])
                 for li in (conflict.head_indices + conflict.inc_indices)
             )
 
-            if enclosing_is_column and not has_obj_hdr_inside:
-                # TYPE 1: Property/flag conflict inside an enclosing column
-                col_disp = conflict.enclosing_stack[-1][3]
+            if (enclosing_is_column or enclosing_has_column) and not has_obj_hdr_inside:
+                # TYPE 1: Property/flag conflict inside an enclosing column (or sub-block like variation inside column)
+                if enclosing_is_column:
+                    col_disp = conflict.enclosing_stack[-1][3]
+                else:
+                    col_part = next((item[3] for item in reversed(conflict.enclosing_stack) if item[1] == "column"), "")
+                    sub_part = f"{conflict.enclosing_stack[-1][1]} '{conflict.enclosing_stack[-1][3]}'"
+                    col_disp = f"{col_part} -> {sub_part}"
                 hdr_id = enclosing_col_hdr_idx.get(c_idx_0, -1)
-                base_outside = enclosing_outside_entries.get(c_idx_0, [])
-                prior_merged = enclosing_seen_entries.get(hdr_id, []) if hdr_id >= 0 else []
+                base_outside = enclosing_outside_entries.get(c_idx_0, []) if enclosing_is_column else []
+                prior_merged = enclosing_seen_entries.get(hdr_id, []) if (enclosing_is_column and hdr_id >= 0) else []
                 outside_entries = base_outside + prior_merged
                 head_entries, _ = parse_column_entries(lines, conflict.head_indices)
                 inc_entries, _ = parse_column_entries(lines, conflict.inc_indices)
@@ -1887,7 +1900,14 @@ def process_merge_columns(
                 print(f"  {CLR_GREEN}[MERGED]{CLR_RESET} Resolved column '{col_disp}' conflict.")
 
             else:
-                # TYPE 2 (or HYBRID Type 1 + Type 2): Enclosing column properties + sibling column block(s) inside conflict markers
+                # TYPE 2 (or HYBRID):
+                # - Enclosing column properties + sibling column(s), OR
+                # - Enclosing table's leading properties (lineageTag, sourceLineageTag, etc.) + column(s) (like Calendar.tmdl), OR
+                # - Whole column block(s)
+                table_lead_entries: List[ColumnEntry] = []
+                table_lead_val_conflicts: List[PropertyValueConflict] = []
+                has_table_lead = False
+
                 if enclosing_is_column:
                     col_indent = conflict.enclosing_stack[-1][0]
                     col_disp = conflict.enclosing_stack[-1][3]
@@ -1895,6 +1915,43 @@ def process_merge_columns(
                     inc_enc_idx, inc_sib_idx = split_slice_enclosing_and_sibling(lines, conflict.inc_indices, col_indent)
                     if not head_enc_idx and not inc_enc_idx:
                         enclosing_is_column = False
+                elif enclosing_is_table:
+                    col_disp = ""
+                    tbl_indent = conflict.enclosing_stack[-1][0]
+                    head_enc_idx, head_sib_idx = split_slice_enclosing_and_sibling(lines, conflict.head_indices, tbl_indent + 3)
+                    inc_enc_idx, inc_sib_idx = split_slice_enclosing_and_sibling(lines, conflict.inc_indices, tbl_indent + 3)
+                    # Actually split before first TMDL_OBJECT_PATTERN line at any indent > tbl_indent
+                    def split_before_first_obj(idxs: List[int]) -> Tuple[List[int], List[int]]:
+                        in_f = False
+                        for p_i, l_i in enumerate(idxs):
+                            ls = lines[l_i].strip()
+                            if ls.startswith("```"):
+                                in_f = not in_f
+                                continue
+                            if in_f or not ls or ls.startswith("///"):
+                                continue
+                            if TMDL_OBJECT_PATTERN.match(lines[l_i]):
+                                return idxs[:p_i], idxs[p_i:]
+                        return idxs, []
+                    head_lead_idx, head_sib_idx = split_before_first_obj(conflict.head_indices)
+                    inc_lead_idx, inc_sib_idx = split_before_first_obj(conflict.inc_indices)
+                    if any(lines[x].strip() for x in head_lead_idx + inc_lead_idx) and (head_sib_idx or inc_sib_idx):
+                        has_table_lead = True
+                        head_lead_entries, _ = parse_column_entries(lines, head_lead_idx)
+                        inc_lead_entries, _ = parse_column_entries(lines, inc_lead_idx)
+                        table_lead_entries, table_lead_val_conflicts, lead_id_err = merge_column_entry_lists(
+                            head_lead_entries, inc_lead_entries, []
+                        )
+                        if lead_id_err:
+                            stats.col_conflicts_found += 1
+                            stats.col_conflicts_skipped += 1
+                            print(
+                                f"  {CLR_RED}[SKIPPED]{CLR_RESET} Conflict {c_idx}/{len(conflicts)} "
+                                f"(lines {conflict.start_line + 1}-{conflict.end_line + 1}): "
+                                f"Table LineageTag/LogicalId still differs — run Option 1 first."
+                            )
+                            continue
+                    head_enc_idx, inc_enc_idx = [], []
                 else:
                     col_disp = ""
                     head_enc_idx, head_sib_idx = [], conflict.head_indices
@@ -2012,11 +2069,12 @@ def process_merge_columns(
                     continue
 
                 col_names_str = ", ".join(merged_by_name[n].col_name for n in ordered_names)
-                display_hdr = (
-                    f"inside column '{col_disp}' + sibling column(s) [{col_names_str}]"
-                    if enclosing_is_column
-                    else f"[{col_names_str}]"
-                )
+                if enclosing_is_column:
+                    display_hdr = f"inside column '{col_disp}' + sibling column(s) [{col_names_str}]"
+                elif has_table_lead:
+                    display_hdr = f"table '{conflict.enclosing_stack[-1][3]}' props + column(s) [{col_names_str}]"
+                else:
+                    display_hdr = f"[{col_names_str}]"
                 print(
                     f"\n  {CLR_BOLD}Column Conflict {c_idx}/{len(conflicts)}{CLR_RESET}: "
                     f"{display_hdr} (lines {conflict.start_line + 1}-{conflict.end_line + 1})"
@@ -2041,7 +2099,20 @@ def process_merge_columns(
                     vc_by_name.setdefault(cname, []).extend(vc_list)
 
                 skipped_block = False
-                if enclosing_is_column and hybrid_val_conflicts:
+                if has_table_lead and table_lead_val_conflicts:
+                    res_lead = resolve_value_conflicts_interactive(
+                        f"table '{conflict.enclosing_stack[-1][3]}'",
+                        None,
+                        table_lead_entries,
+                        table_lead_val_conflicts,
+                        preset_accept,
+                    )
+                    if res_lead is None:
+                        skipped_block = True
+                    else:
+                        _, table_lead_entries = res_lead
+
+                if not skipped_block and enclosing_is_column and hybrid_val_conflicts:
                     res_enc = resolve_value_conflicts_interactive(
                         f"column '{col_disp}'", None, hybrid_enc_entries, hybrid_val_conflicts, preset_accept
                     )
@@ -2143,6 +2214,11 @@ def process_merge_columns(
                     emitted_lines.extend(enc_rendered)
                     if hybrid_hdr_id >= 0:
                         enclosing_seen_entries.setdefault(hybrid_hdr_id, []).extend(hybrid_enc_entries)
+                elif has_table_lead and table_lead_entries:
+                    lead_rendered = render_column_entries_lines(
+                        table_lead_entries, eol, add_leading_blank_before_meta=False
+                    )
+                    emitted_lines.extend(lead_rendered)
 
                 for cname in ordered_names:
                     if cname in merged_into_prior:
@@ -2494,6 +2570,324 @@ def process_files(
             print(f"  {CLR_GREEN}[SAVED]{CLR_RESET} {file_path}")
 
 
+def _repair_json_commas(text: str) -> str:
+    """Repairs common missing/trailing commas left by partial Git merges inside JSON."""
+    text = re.sub(r",\s*,", ",", text)
+    lines = text.splitlines(keepends=True)
+    fixed: List[str] = []
+    n = len(lines)
+    for i, line in enumerate(lines):
+        fixed.append(line)
+        if i < n - 1:
+            cs = line.strip()
+            ns = lines[i + 1].strip()
+            if cs and not cs.endswith((",", "{", "[")) and (
+                cs.endswith(("}", "]", '"')) or bool(re.search(r'(?::\s*(?:true|false|null|-?\d+(?:\.\d+)?))$', cs))
+            ) and ns.startswith(("{", "[", '"')):
+                eol = "\r\n" if line.endswith("\r\n") else "\n"
+                fixed[-1] = line.rstrip("\r\n") + "," + eol
+    out = "".join(fixed)
+    out = re.sub(r",\s*([\}\]])", r"\n\1", out)
+    return out
+
+
+def try_parse_culture_json(json_str: str) -> Optional[Any]:
+    try:
+        return json.loads(json_str)
+    except Exception:
+        try:
+            return json.loads(_repair_json_commas(json_str))
+        except Exception:
+            return None
+
+
+def deep_merge_culture_json(head_val: Any, inc_val: Any, priority: str) -> Any:
+    """
+    Recursively deep-merges two JSON structures (such as `linguisticMetadata` in en-US.tmdl)
+    including keys/items from BOTH sides and deduplicating identical entries.
+    """
+    if isinstance(head_val, dict) and isinstance(inc_val, dict):
+        merged: Dict[str, Any] = {}
+        for k, v in head_val.items():
+            if k in inc_val:
+                merged[k] = deep_merge_culture_json(v, inc_val[k], priority)
+            else:
+                merged[k] = v
+        for k, v in inc_val.items():
+            if k not in merged:
+                merged[k] = v
+        return merged
+
+    if isinstance(head_val, list) and isinstance(inc_val, list):
+        merged_list: List[Any] = []
+        seen_serialized: Set[str] = set()
+        primary = inc_val if priority == "incoming" else head_val
+        secondary = head_val if priority == "incoming" else inc_val
+        for item in primary + secondary:
+            sig = json.dumps(item, sort_keys=True, ensure_ascii=False)
+            if sig not in seen_serialized:
+                seen_serialized.add(sig)
+                merged_list.append(item)
+        return merged_list
+
+    if head_val == inc_val:
+        return head_val
+    return inc_val if priority == "incoming" else head_val
+
+
+def extract_culture_linguistic_json(lines: List[str]) -> Optional[Tuple[List[str], str, List[str], str]]:
+    """
+    Splits a culture .tmdl file into:
+    (prefix_lines_including_linguisticMetadata_hdr, json_text, suffix_lines_like_contentType, json_indent_str).
+    """
+    lm_idx: Optional[int] = None
+    for idx, line in enumerate(lines):
+        if re.match(r"^\s*linguisticMetadata\s*=\s*", line, re.IGNORECASE):
+            lm_idx = idx
+            break
+    if lm_idx is None:
+        return None
+
+    lm_line = lines[lm_idx]
+    m_lm = re.match(r"^(\s*linguisticMetadata\s*=\s*)(.*)$", lm_line.rstrip("\r\n"), re.IGNORECASE)
+    if not m_lm:
+        return None
+
+    hdr_part = m_lm.group(1)
+    inline_rest = m_lm.group(2).strip()
+    eol = detect_file_eol(lines)
+
+    json_lines: List[str] = []
+    json_indent = "\t\t\t"
+    suffix_start = lm_idx + 1
+
+    if inline_rest:
+        json_lines.append(inline_rest)
+        if not (inline_rest.startswith("{") and inline_rest.endswith("}")):
+            # Multi-line starting on same line as `linguisticMetadata = {`
+            brace_depth = inline_rest.count("{") - inline_rest.count("}")
+            j = lm_idx + 1
+            while j < len(lines) and brace_depth > 0:
+                json_lines.append(lines[j])
+                brace_depth += lines[j].count("{") - lines[j].count("}")
+                j += 1
+            suffix_start = j
+    else:
+        # Multi-line indented JSON block starting on next line
+        j = lm_idx + 1
+        while j < len(lines) and not lines[j].strip():
+            j += 1
+        if j < len(lines):
+            json_indent = lines[j][: len(lines[j]) - len(lines[j].lstrip())]
+            brace_depth = 0
+            started = False
+            while j < len(lines):
+                cur = lines[j]
+                json_lines.append(cur)
+                brace_depth += cur.count("{") - cur.count("}")
+                if "{" in cur:
+                    started = True
+                j += 1
+                if started and brace_depth <= 0:
+                    break
+            suffix_start = j
+
+    prefix_lines = lines[:lm_idx] + [f"{hdr_part.rstrip()}{eol}"]
+    suffix_lines = lines[suffix_start:]
+    return prefix_lines, "\n".join(l.strip() if l.strip().startswith("{") and len(json_lines) == 1 else l for l in json_lines), suffix_lines, json_indent
+
+
+def process_merge_culture_files(
+    target_files: List[Path],
+    dry_run: bool,
+    preset_accept: Optional[str],
+    auto_merge_all: bool,
+    stats: Stats,
+) -> None:
+    """
+    Option 3: Fixes culture files (`en-US.tmdl` / `cultures/*.tmdl`) by deep-merging
+    `linguisticMetadata` JSON (Entities, Terms, Relationships, etc.) from BOTH sides.
+    """
+    auto_yes = auto_merge_all
+    priority = preset_accept  # "incoming" or "outgoing"
+
+    print("\n" + CLR_CYAN + "=" * 80 + CLR_RESET)
+    print(f"{CLR_BOLD}  PBIP Culture File Merger (Option 3 — en-US.tmdl / cultures/*.tmdl, Both Sides){CLR_RESET}")
+    if dry_run:
+        print(f"  {CLR_YELLOW}[DRY-RUN MODE] No files will be modified.{CLR_RESET}")
+    print(CLR_CYAN + "=" * 80 + CLR_RESET)
+
+    culture_files: List[Path] = []
+    for fp in target_files:
+        if fp.suffix.lower() != ".tmdl":
+            continue
+        if fp.parent.name.lower() == "cultures":
+            culture_files.append(fp)
+            continue
+        try:
+            head_txt = fp.read_text(encoding="utf-8", errors="ignore")[:300].lstrip()
+            if head_txt.lower().startswith("cultureinfo "):
+                culture_files.append(fp)
+        except Exception:
+            pass
+
+    for f_idx, file_path in enumerate(culture_files, 1):
+        try:
+            raw_bytes = file_path.read_bytes()
+        except Exception:
+            stats.files_skipped_binary += 1
+            continue
+
+        has_bom = raw_bytes.startswith(b"\xef\xbb\xbf")
+        try:
+            content = (raw_bytes[3:] if has_bom else raw_bytes).decode("utf-8")
+        except UnicodeDecodeError:
+            stats.files_skipped_binary += 1
+            continue
+
+        stats.files_scanned += 1
+        if "<<<<<<<" not in content:
+            continue
+
+        stats.files_with_conflicts += 1
+        stats.culture_conflicts_found += 1
+        lines = content.splitlines(keepends=True)
+        eol = detect_file_eol(lines)
+
+        # Reconstruct HEAD and INCOMING full variants
+        head_lines: List[str] = []
+        inc_lines: List[str] = []
+        i = 0
+        n = len(lines)
+        while i < n:
+            st = lines[i].strip()
+            if st.startswith("<<<<<<<"):
+                base_idx: Optional[int] = None
+                sep_idx: Optional[int] = None
+                end_idx: Optional[int] = None
+                j = i + 1
+                while j < n:
+                    js = lines[j].strip()
+                    if js.startswith("|||||||") and sep_idx is None:
+                        base_idx = j
+                    elif js.startswith("=======") and sep_idx is None:
+                        sep_idx = j
+                    elif js.startswith(">>>>>>>") and sep_idx is not None:
+                        end_idx = j
+                        break
+                    j += 1
+                if sep_idx is not None and end_idx is not None:
+                    h_end = base_idx if base_idx is not None else sep_idx
+                    head_lines.extend(lines[i + 1 : h_end])
+                    inc_lines.extend(lines[sep_idx + 1 : end_idx])
+                    i = end_idx + 1
+                    continue
+            head_lines.append(lines[i])
+            inc_lines.append(lines[i])
+            i += 1
+
+        head_ext = extract_culture_linguistic_json(head_lines)
+        inc_ext = extract_culture_linguistic_json(inc_lines)
+        if not head_ext or not inc_ext:
+            stats.culture_files_skipped += 1
+            print(f"  {CLR_YELLOW}[SKIPPED]{CLR_RESET} {file_path}: Could not locate `linguisticMetadata =` block on both sides.")
+            continue
+
+        h_pref, h_json_str, h_suff, json_indent = head_ext
+        _, i_json_str, i_suff, _ = inc_ext
+
+        h_data = try_parse_culture_json(h_json_str)
+        i_data = try_parse_culture_json(i_json_str)
+        if h_data is None or i_data is None:
+            stats.culture_files_skipped += 1
+            print(f"  {CLR_RED}[SKIPPED]{CLR_RESET} {file_path}: Could not parse linguisticMetadata JSON on one or both sides.")
+            continue
+
+        h_entities = len(h_data.get("Entities", {})) if isinstance(h_data, dict) else 0
+        i_entities = len(i_data.get("Entities", {})) if isinstance(i_data, dict) else 0
+
+        print(f"\n{CLR_BOLD}Culture File [{f_idx}/{len(culture_files)}]: {file_path}{CLR_RESET}")
+        print(f"  Outgoing Entities: {h_entities} | Incoming Entities: {i_entities}")
+
+        if dry_run:
+            preview_merged = deep_merge_culture_json(h_data, i_data, priority or "incoming")
+            m_entities = len(preview_merged.get("Entities", {})) if isinstance(preview_merged, dict) else 0
+            print(f"  [PREVIEW] Deep-merged Entities from both sides: {m_entities}")
+            continue
+
+        if priority not in ("incoming", "outgoing"):
+            print("  Choose priority on scalar/key collisions (unique Entities/Terms from BOTH sides are always kept):")
+            print("    1 - Prioritize INCOMING on collisions")
+            print("    2 - Prioritize OUTGOING on collisions")
+            while True:
+                p_ans = input("  Enter choice (1 or 2): ").strip()
+                if p_ans == "1":
+                    priority = "incoming"
+                    break
+                if p_ans == "2":
+                    priority = "outgoing"
+                    break
+                print("  Invalid choice. Enter 1 or 2.")
+
+        merged_data = deep_merge_culture_json(h_data, i_data, priority)
+        m_entities = len(merged_data.get("Entities", {})) if isinstance(merged_data, dict) else 0
+        print(f"  {CLR_GREEN}--> Merged unique Entities from both sides: {m_entities}{CLR_RESET}")
+
+        if not auto_yes:
+            while True:
+                c_ans = input("  Apply merged culture file? (y = Yes, ya = Yes all, s = Skip): ").strip().lower()
+                if c_ans in ("y", "1", "yes"):
+                    break
+                if c_ans in ("ya", "a", "all"):
+                    auto_yes = True
+                    break
+                if c_ans in ("s", "skip"):
+                    stats.culture_files_skipped += 1
+                    merged_data = None
+                    break
+                print("  Invalid choice. Enter y, ya, or s.")
+
+        if merged_data is None:
+            continue
+
+        # Serialize JSON cleanly indented under linguisticMetadata =
+        json_dump_lines = json.dumps(merged_data, indent=2, ensure_ascii=False).splitlines()
+        indented_json = [f"{json_indent}{jl}{eol}" for jl in json_dump_lines]
+
+        # Deduplicate suffix lines (e.g. `contentType: json`) preserving order
+        seen_suff: Set[str] = set()
+        final_suff: List[str] = []
+        for sl in (i_suff if priority == "incoming" else h_suff) + (h_suff if priority == "incoming" else i_suff):
+            sk = sl.strip().lower()
+            if not sk:
+                continue
+            if sk not in seen_suff:
+                seen_suff.add(sk)
+                final_suff.append(sl if sl.endswith(("\n", "\r")) else sl + eol)
+
+        # Deduplicate prefix lines (e.g. `cultureInfo en-US` + `linguisticMetadata =`)
+        seen_pref: Set[str] = set()
+        final_pref: List[str] = []
+        for pl in h_pref:
+            pk = pl.strip().lower()
+            if not pk:
+                if final_pref and final_pref[-1].strip():
+                    final_pref.append(eol)
+                continue
+            if pk not in seen_pref:
+                seen_pref.add(pk)
+                final_pref.append(pl if pl.endswith(("\n", "\r")) else pl + eol)
+
+        final_lines = final_pref + indented_json + final_suff
+        encoded = "".join(final_lines).encode("utf-8")
+        if has_bom:
+            encoded = b"\xef\xbb\xbf" + encoded
+        file_path.write_bytes(encoded)
+        stats.culture_files_merged += 1
+        stats.files_modified += 1
+        print(f"  {CLR_GREEN}[SAVED]{CLR_RESET} {file_path}")
+
+
 def print_summary(stats: Stats, dry_run: bool, mode: str = "both") -> None:
     print("\n" + CLR_CYAN + "=" * 80 + CLR_RESET)
     print(CLR_BOLD + ("  DRY-RUN SUMMARY" if dry_run else "  FINAL SUMMARY") + CLR_RESET)
@@ -2506,6 +2900,11 @@ def print_summary(stats: Stats, dry_run: bool, mode: str = "both") -> None:
         if not dry_run:
             print(f"  Column conflicts merged        : {stats.col_conflicts_merged}")
             print(f"  Column conflicts skipped       : {stats.col_conflicts_skipped}")
+    elif mode == "merge_cultures":
+        print(f"  Culture files with conflicts   : {stats.culture_conflicts_found}")
+        if not dry_run:
+            print(f"  Culture files merged           : {stats.culture_files_merged}")
+            print(f"  Culture files skipped          : {stats.culture_files_skipped}")
     else:
         print(f"  Matched ID conflicts found     : {stats.id_matches_found}")
         if not dry_run:
@@ -2518,52 +2917,55 @@ def print_summary(stats: Stats, dry_run: bool, mode: str = "both") -> None:
 
 
 def choose_menu_option() -> Optional[str]:
-    """Returns ('both'|'merge_columns'|'lineage'|'logical_id'|'dry_run') or None to exit."""
+    """Returns ('both'|'merge_columns'|'merge_cultures'|'lineage'|'logical_id'|'dry_run') or None to exit."""
     print("\n" + CLR_CYAN + "=" * 80 + CLR_RESET)
-    print(CLR_BOLD + "  Power BI PBIP LineageTag, LogicalId & Column Merge Resolver" + CLR_RESET)
+    print(CLR_BOLD + "  Power BI PBIP LineageTag, LogicalId, Column & Culture Merge Resolver" + CLR_RESET)
     print(CLR_CYAN + "=" * 80 + CLR_RESET)
     print("  1 - Fix All Lineage & Logical IDs First (sync matching IDs, keep additions/conflicts)")
-    print("  2 - Merge TMDL Column Additions & Resolve Conflicts (isHidden/extra props, no duplicates)")
-    print("  3 - Fix LineageTags Only (lineageTag, sourceLineageTag)")
-    print("  4 - Fix LogicalIds Only (logicalId, sourceLogicalId)")
-    print("  5 - Dry-Run Preview (Scan & report ID + Column Merge conflicts without modifying files)")
-    print("  6 - Exit")
+    print("  2 - Merge TMDL Column/Table Additions & Resolve Conflicts (both sides, no duplicates)")
+    print("  3 - Fix Culture Files (en-US.tmdl / cultures/*.tmdl — deep merge linguisticMetadata from both sides)")
+    print("  4 - Fix LineageTags Only (lineageTag, sourceLineageTag)")
+    print("  5 - Fix LogicalIds Only (logicalId, sourceLogicalId)")
+    print("  6 - Dry-Run Preview (Scan & report ID + Column + Culture conflicts without modifying files)")
+    print("  7 - Exit")
     while True:
-        choice = input("Enter option (1, 2, 3, 4, 5, or 6): ").strip()
+        choice = input("Enter option (1, 2, 3, 4, 5, 6, or 7): ").strip()
         if choice == "1":
             return "both"
         if choice == "2":
             return "merge_columns"
         if choice == "3":
-            return "lineage"
+            return "merge_cultures"
         if choice == "4":
-            return "logical_id"
+            return "lineage"
         if choice == "5":
-            return "dry_run"
+            return "logical_id"
         if choice == "6":
+            return "dry_run"
+        if choice == "7":
             return None
-        print("Invalid input. Please enter 1, 2, 3, 4, 5, or 6.")
+        print("Invalid input. Please enter 1, 2, 3, 4, 5, 6, or 7.")
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(
-        description="Sync LineageTag & LogicalId conflicts first, and merge TMDL column additions cleanly."
+        description="Sync LineageTag & LogicalId conflicts first, merge TMDL column additions, and deep-merge en-US.tmdl culture files."
     )
     parser.add_argument("path", nargs="?", help="Path to PBIP project folder or file.")
     parser.add_argument(
         "--mode",
-        choices=["both", "merge_columns", "lineage", "logical_id"],
-        help="Mode: 'both' (IDs first), 'merge_columns' (merge TMDL column additions), 'lineage', or 'logical_id'.",
+        choices=["both", "merge_columns", "merge_cultures", "lineage", "logical_id"],
+        help="Mode: 'both' (IDs first), 'merge_columns', 'merge_cultures' (en-US.tmdl), 'lineage', or 'logical_id'.",
     )
     parser.add_argument(
         "--accept",
         choices=["incoming", "outgoing"],
-        help="Auto-accept 'incoming' or 'outgoing' for ID sync or property value conflicts without prompting.",
+        help="Auto-accept 'incoming' or 'outgoing' for ID sync, property value, or culture collisions without prompting.",
     )
     parser.add_argument(
         "--auto-merge",
         action="store_true",
-        help="Automatically merge compatible TMDL column additions in merge_columns mode without confirmation.",
+        help="Automatically merge compatible TMDL column or culture additions without confirmation.",
     )
     parser.add_argument(
         "--dry-run",
@@ -2598,6 +3000,8 @@ def main() -> None:
         mode = args.mode or "both"
         if mode == "merge_columns":
             process_merge_columns(target_files, args.dry_run, args.accept, args.auto_merge, stats)
+        elif mode == "merge_cultures":
+            process_merge_culture_files(target_files, args.dry_run, args.accept, args.auto_merge, stats)
         else:
             process_files(target_files, mode, args.dry_run, args.accept, stats)
         print_summary(stats, args.dry_run, mode=mode)
@@ -2618,9 +3022,15 @@ def main() -> None:
             stats_col = Stats()
             process_merge_columns(target_files, True, None, False, stats_col)
             print_summary(stats_col, True, mode="merge_columns")
+            stats_cult = Stats()
+            process_merge_culture_files(target_files, True, None, False, stats_cult)
+            print_summary(stats_cult, True, mode="merge_cultures")
         elif sel == "merge_columns":
             process_merge_columns(target_files, False, None, False, stats)
             print_summary(stats, False, mode="merge_columns")
+        elif sel == "merge_cultures":
+            process_merge_culture_files(target_files, False, None, False, stats)
+            print_summary(stats, False, mode="merge_cultures")
         else:
             process_files(target_files, sel, False, None, stats)
             print_summary(stats, False, mode=sel)
