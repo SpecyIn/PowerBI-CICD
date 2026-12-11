@@ -187,20 +187,48 @@ def _is_valid_tmdl_obj(m_obj: Optional[re.Match]) -> bool:
     return True
 
 
-def _looks_like_expr_exit_prop(stripped: str) -> bool:
-    if (
-        _EXIT_CHANGED_RE.match(stripped)
-        or _EXIT_ANNOTATION_RE.match(stripped)
-        or _EXIT_REF_RE.match(stripped)
-    ):
-        return True
-    if re.match(r"^[A-Za-z_][A-Za-z0-9_]*$", stripped) and stripped.lower() in KNOWN_BOOL_FLAGS:
-        return True
-    m_col = _EXIT_PROP_COLON_RE.match(stripped)
-    if m_col:
-        kr = m_col.group("key")
-        return kr[0].islower() and kr.lower() in KNOWN_EXIT_COLON_KEYS
+def _is_tmdl_fence_line(st: str) -> bool:
+    return st.startswith("```") or bool(re.search(r"=\s*```", st))
+
+
+def _looks_like_expr_exit_prop(line: str, stripped: str, ind: int, expr_owner_indent: int, expr_otype: str) -> bool:
+    m_nx = TMDL_OBJ_PATTERN.match(line)
+    if _is_valid_tmdl_obj(m_nx):
+        ot = m_nx.group("type").lower()
+        if ind <= expr_owner_indent:
+            return True
+        if ind <= expr_owner_indent + 4 and ot in ("variation", "hierarchy", "level", "column", "measure", "partition"):
+            return True
+    if ind <= expr_owner_indent + 4:
+        if expr_otype == "table" and ind <= expr_owner_indent:
+            return False
+        if (
+            _EXIT_CHANGED_RE.match(stripped)
+            or _EXIT_ANNOTATION_RE.match(stripped)
+            or _EXIT_REF_RE.match(stripped)
+        ):
+            return True
+        if re.match(r"^[A-Za-z_][A-Za-z0-9_]*$", stripped) and stripped.lower() in KNOWN_BOOL_FLAGS:
+            return True
+        m_col = _EXIT_PROP_COLON_RE.match(stripped)
+        if m_col:
+            kr = m_col.group("key")
+            return kr[0].islower() and kr.lower() in KNOWN_EXIT_COLON_KEYS
     return False
+
+
+def _resolve_scan_root(target_path: Path) -> Path:
+    """Expands a table subfolder or single .tmdl file up to its SemanticModel / definition root."""
+    p = target_path if target_path.is_dir() else target_path.parent
+    for parent in [p] + list(p.parents):
+        if parent.name.lower().endswith(".semanticmodel"):
+            return target_path if target_path.is_dir() and any(
+                d.name.lower().endswith(".semanticmodel") for d in target_path.iterdir() if d.is_dir()
+            ) else parent
+    for parent in [p] + list(p.parents):
+        if parent.name.lower() == "definition":
+            return parent
+    return p
 
 
 def _infer_semantic_model_root(file_path: Path, fallback_root: Path) -> Path:
@@ -217,21 +245,18 @@ def _infer_semantic_model_root(file_path: Path, fallback_root: Path) -> Path:
 
 def collect_tmdl_files_by_model(target_path: Path) -> Dict[Path, List[Path]]:
     """Collects all .tmdl files grouped by Semantic Model root."""
+    scan_root = _resolve_scan_root(target_path)
     files_list: List[Path] = []
-    if target_path.is_file():
-        if target_path.suffix.lower() == ".tmdl":
-            files_list.append(target_path)
-    else:
-        for root, dirs, files in os.walk(target_path):
-            dirs[:] = sorted(d for d in dirs if d not in IGNORED_DIRS)
-            for fname in sorted(files):
-                fp = Path(root) / fname
-                if fp.suffix.lower() == ".tmdl":
-                    files_list.append(fp)
+    for root, dirs, files in os.walk(scan_root):
+        dirs[:] = sorted(d for d in dirs if d not in IGNORED_DIRS)
+        for fname in sorted(files):
+            fp = Path(root) / fname
+            if fp.suffix.lower() == ".tmdl":
+                files_list.append(fp)
 
     grouped: Dict[Path, List[Path]] = {}
     for fp in files_list:
-        mroot = _infer_semantic_model_root(fp, target_path)
+        mroot = _infer_semantic_model_root(fp, scan_root)
         grouped.setdefault(mroot, []).append(fp)
     return grouped
 
@@ -256,27 +281,29 @@ def parse_lineage_tags_in_file(
     in_fence = False
     in_expr_body = False
     expr_owner_indent = -1
+    expr_otype = ""
 
     for i, line in enumerate(lines):
         stripped = line.strip()
 
-        if "```" in stripped:
+        if stripped.startswith("///") and not in_fence:
+            continue
+
+        if _is_tmdl_fence_line(stripped):
             if stripped.count("```") % 2 == 1:
                 in_fence = not in_fence
             continue
 
-        if in_fence or not stripped or stripped.startswith("///"):
+        if in_fence or not stripped:
             continue
 
         ws = line[: len(line) - len(line.lstrip())]
         ind = get_indent_level(ws)
 
         if in_expr_body:
-            m_next = TMDL_OBJ_PATTERN.match(line)
-            if _is_valid_tmdl_obj(m_next) and ind <= expr_owner_indent:
+            if _looks_like_expr_exit_prop(line, stripped, ind, expr_owner_indent, expr_otype):
                 in_expr_body = False
-            elif _looks_like_expr_exit_prop(stripped) and ind <= expr_owner_indent + 4:
-                in_expr_body = False
+                expr_otype = ""
             else:
                 continue
 
@@ -290,16 +317,18 @@ def parse_lineage_tags_in_file(
             oname, has_eq = extract_tmdl_obj_name(hdr)
             disp = oname if oname else f"({otype})"
             stack.append((ind, otype, disp.lower(), disp))
-            if has_eq and otype in ("measure", "column", "expression", "calculationitem", "partition"):
+            if has_eq and otype in ("table", "measure", "column", "expression", "calculationitem", "partition"):
                 in_expr_body = True
                 expr_owner_indent = ind
+                expr_otype = otype
             continue
 
-        # Detect `source =` / `expression =` / `filterExpression =` body inside objects (e.g. partition)
-        m_eq_start = re.match(r"^(source|expression|filterExpression)\s*=", stripped)
+        # Detect `source =` / `expression =` / `filterExpression =` / `formatStringDefinition =` body inside objects
+        m_eq_start = re.match(r"^(source|expression|filterExpression|formatStringDefinition)\s*=", stripped)
         if m_eq_start and stack:
             in_expr_body = True
             expr_owner_indent = ind
+            expr_otype = "prop"
             continue
 
         m_lt = LINEAGE_TAG_LINE_RE.match(line)
@@ -411,7 +440,8 @@ def process_lineage_tag_dedup(
                 raw_bytes = fp.read_bytes()
                 has_bom = raw_bytes.startswith(b"\xef\xbb\xbf")
                 text = (raw_bytes[3:] if has_bom else raw_bytes).decode("utf-8")
-            except Exception:
+            except Exception as exc:
+                print(f"  {CLR_RED}[READ ERROR]{CLR_RESET} {fp}: {exc}")
                 continue
 
             stats.tmdl_files_scanned += 1
@@ -424,6 +454,35 @@ def process_lineage_tag_dedup(
                     f"(resolve <<<<<<< markers first)"
                 )
                 continue
+
+            # Sanity-check: ensure NO `lineageTag:` outside ``` fences was missed
+            parsed_lines = {o.line_idx for o in occs}
+            in_f_raw = False
+            for r_idx, r_line in enumerate(lines):
+                rs = r_line.strip()
+                if rs.startswith("///") and not in_f_raw:
+                    continue
+                if _is_tmdl_fence_line(rs):
+                    if rs.count("```") % 2 == 1:
+                        in_f_raw = not in_f_raw
+                    continue
+                if not in_f_raw and r_idx not in parsed_lines:
+                    m_raw = LINEAGE_TAG_LINE_RE.match(r_line)
+                    if m_raw:
+                        r_val = m_raw.group("rest").strip().strip("\"'")
+                        if r_val:
+                            occs.append(
+                                LineageTagOccurrence(
+                                    file_path=fp,
+                                    line_idx=r_idx,
+                                    raw_value=r_val,
+                                    norm_value=r_val.lower(),
+                                    prefix=m_raw.group("prefix"),
+                                    suffix=r_line[len(m_raw.group("prefix") + m_raw.group("rest")):],
+                                    owner_key=(("file", fp.stem.lower()),),
+                                    owner_label=f"{fp.name} (line {r_idx + 1})",
+                                )
+                            )
 
             file_cache[fp] = (has_bom, lines)
             for occ in occs:
